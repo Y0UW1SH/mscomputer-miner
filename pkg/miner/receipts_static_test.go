@@ -130,9 +130,7 @@ func TestStaticResponsesRecordLeavesTheEdgeCanRecompute(t *testing.T) {
 		if leaf.RequestDigest, err = organic.ReceiptRequestDigest(call.request); err != nil {
 			t.Fatal(err)
 		}
-		if leaf.ResponseHeaderSHA256, err = receiptHeaderDigest(call.answer.Header()); err != nil {
-			t.Fatal(err)
-		}
+		leaf.ResponseHeaderSHA256 = organic.ReceiptHTTPHeaderSHA256(call.answer.Header())
 		hash, err := leaf.Hash()
 		if err != nil {
 			t.Fatal(err)

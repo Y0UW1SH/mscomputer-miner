@@ -906,11 +906,24 @@ func TestLeaseStatusDocumentsAndVector(t *testing.T) {
 		}
 		return receipt
 	}
+	// A miner-signed lease_status that fails with a lease-ended code its
+	// stage cannot carry: a valid signature, but no valid receipt.
+	mislabelled := baseOpReceipt(t, request)
+	mislabelled.Stage, mislabelled.ErrorCode = sandbox.OpStageFailed, str("released")
+	signature, err := protocol.SignDomainDocument(protocol.SandboxOpReceiptSigningDomain, mislabelled, miner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mislabelled.Signature = signature
+	if err := protocol.VerifySandboxOpReceiptV1(mislabelled, miner.Public().(ed25519.PublicKey)); err == nil {
+		t.Fatal("failed lease_status receipt claiming released verified")
+	}
 	vector := map[string]any{
-		"request":         request,
-		"receipt":         sign(sandbox.OpStageCompleted, nil),
-		"refused_receipt": sign(sandbox.OpStageRefused, str("sandbox_exited")),
-		"failed_receipt":  sign(sandbox.OpStageFailed, str(sandbox.OpCodeRuntimeFailed)),
+		"request":             request,
+		"receipt":             sign(sandbox.OpStageCompleted, nil),
+		"refused_receipt":     sign(sandbox.OpStageRefused, str("sandbox_exited")),
+		"failed_receipt":      sign(sandbox.OpStageFailed, str(sandbox.OpCodeRuntimeFailed)),
+		"mislabelled_receipt": mislabelled,
 	}
 	encoded, err := json.MarshalIndent(vector, "", " ")
 	if err != nil {

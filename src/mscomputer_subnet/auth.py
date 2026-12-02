@@ -9,6 +9,8 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
+import os
 import secrets
 import sqlite3
 import threading
@@ -24,6 +26,21 @@ from pydantic import BaseModel
 
 from .miner_endpoint import parse_message as parse_miner_endpoint_message
 from .protocol import ServiceKeyBinding
+
+LOGGER = logging.getLogger(__name__)
+
+#: Maximum lifetime of a service binding, ``expires_at_block -
+#: valid_from_block``: four hours of 12 s blocks, twice the two-tempo
+#: lifetime honest signers use at tempo 360. Signers clamp their bindings to
+#: ``SERVICE_BINDING_MAX_LIFETIME_BLOCKS`` and renew them on every handshake
+#: (see ``service_binding_expiry``); verifiers allow
+#: ``SERVICE_BINDING_SKEW_BLOCKS`` on top for the signer's ``valid_from_block``
+#: lagging its snapshot (``min(snapshot.block, chain_block)``).
+SERVICE_BINDING_MAX_LIFETIME_BLOCKS = 1200
+SERVICE_BINDING_SKEW_BLOCKS = 4
+#: ``log`` (default, transition) accepts an over-long binding and logs it;
+#: ``enforce`` refuses it. Read on every verification.
+SERVICE_BINDING_LIFETIME_ENV = "MSCOMPUTER_SERVICE_BINDING_LIFETIME"
 
 BRIDGE_VERSION = "1"
 BRIDGE_MAX_BODY = 1 << 20
@@ -439,6 +456,11 @@ class SQLiteNonceStore:
                 hotkey TEXT NOT NULL, nonce_ns INTEGER NOT NULL, expires_at_ns INTEGER NOT NULL,
                 PRIMARY KEY(hotkey, nonce_ns))"""
             )
+            # Each check prunes expired rows; the index keeps that a range
+            # delete instead of a table scan.
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS btauth_nonces_expiry ON btauth_nonces(expires_at_ns)"
+            )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=5.0)
@@ -484,6 +506,45 @@ def qualification_ping_message(
     return QUALIFICATION_PING_DOMAIN + b"\x00" + body
 
 
+def service_binding_expiry(snapshot_block: int, tempo: int) -> int:
+    """``expires_at_block`` for a binding signed at ``snapshot_block``.
+
+    Two tempos (at least 12 blocks), clamped so that with a
+    ``valid_from_block`` up to ``SERVICE_BINDING_SKEW_BLOCKS`` behind the
+    snapshot the binding stays within ``SERVICE_BINDING_MAX_LIFETIME_BLOCKS``.
+    Signers renew on every handshake, well inside that lifetime.
+    """
+
+    cap = SERVICE_BINDING_MAX_LIFETIME_BLOCKS - SERVICE_BINDING_SKEW_BLOCKS
+    lifetime = min(max(tempo * 2, 12), cap)
+    return snapshot_block + lifetime
+
+
+def service_binding_lifetime_enforced() -> bool:
+    mode = os.environ.get(SERVICE_BINDING_LIFETIME_ENV, "log")
+    if mode not in {"log", "enforce"}:
+        raise ValueError(f"{SERVICE_BINDING_LIFETIME_ENV} must be log or enforce")
+    return mode == "enforce"
+
+
+def check_service_binding_lifetime(binding: ServiceKeyBinding) -> None:
+    """Refuse (enforce) or log (transition) a binding that lives too long."""
+
+    lifetime = binding.expires_at_block - binding.valid_from_block
+    if lifetime <= SERVICE_BINDING_MAX_LIFETIME_BLOCKS + SERVICE_BINDING_SKEW_BLOCKS:
+        return
+    if service_binding_lifetime_enforced():
+        raise ValueError("service binding lifetime exceeds the maximum")
+    LOGGER.warning(
+        "service binding lifetime %s blocks exceeds the maximum %s (accepted during transition)"
+        " role=%s hotkey=%s",
+        lifetime,
+        SERVICE_BINDING_MAX_LIFETIME_BLOCKS,
+        binding.role,
+        binding.hotkey,
+    )
+
+
 def sign_service_binding(binding: ServiceKeyBinding, signer: Any) -> ServiceKeyBinding:
     if isinstance(signer, HotkeySigningFacade):
         return signer.sign_service_binding(binding)
@@ -522,6 +583,7 @@ def verify_service_binding(
         raise ValueError("service binding identity, challenge, or transport mismatch")
     if current_block < binding.valid_from_block or current_block >= binding.expires_at_block:
         raise ValueError("service binding is not current")
+    check_service_binding_lifetime(binding)
     try:
         signature = bytes.fromhex(binding.signature.removeprefix("0x"))
     except ValueError as exc:

@@ -168,6 +168,11 @@ func TestSandboxExecStartOwnerEndsFailedAfterTheStoreRecovers(t *testing.T) {
 	if _, _, err := f.run(start, execPayload); err != nil {
 		t.Fatal(err)
 	}
+	// The slow readings are the start owner's alone: waitExecState reads
+	// through the same store clock, and a poll that took one of them would
+	// leave the owner's last try a fast read that (correctly) starts the
+	// exec. Poll only once the owner has spent all three.
+	waitFor(t, "the start owner's slow reads", func() bool { return slow.slow.Load() <= 0 })
 	execID := protocol.SandboxOpIDV1(start)
 	waitExecState(t, f, execID, sandbox.ExecStateFailed)
 	if f.backend.count(sandbox.OpExecStart) != 0 {

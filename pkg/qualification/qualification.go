@@ -29,12 +29,30 @@ const (
 	CommitmentSchema      = organic.SchemaPrefix + "miner-qualification-commitment.v1"
 	OpeningsRequestSchema = organic.SchemaPrefix + "miner-qualification-openings-request.v1"
 	OpeningsSchema        = organic.SchemaPrefix + "miner-qualification-openings.v1"
+	// OpeningsSchemaV2 answers a v4-fill challenge: each opening carries
+	// RefsV4 references (refs) instead of one (ref).
+	OpeningsSchemaV2 = organic.SchemaPrefix + "miner-qualification-openings.v2"
 	// Signing domains follow the static family: the schema name without
 	// its version suffix, then /v1/ed25519.
 	CommitmentSigningDomain = organic.SchemaPrefix + "miner-qualification-commitment/v1/ed25519"
 	OpeningsSigningDomain   = organic.SchemaPrefix + "miner-qualification-openings/v1/ed25519"
+	OpeningsV2SigningDomain = organic.SchemaPrefix + "miner-qualification-openings/v2/ed25519"
 
 	payloadDomain = "mcq-payload-v1"
+)
+
+// Fill versions. A challenge without fill_version is the v2 fill
+// ("mcq-fill-v2", 16 KiB blocks), exactly as before the member existed;
+// "v4" is the v4 fill ("mcq-fill-v4", 4 KiB blocks, RefsV4
+// references). The member is covered by challenge_sha256, so a commitment
+// binds its version. "v2" is never sent explicitly: its canonical form is
+// the member's absence.
+const (
+	FillVersionV2 = "v2"
+	FillVersionV4 = "v4"
+	// FillVersionsFeature is the miner agent capability feature for the v4
+	// fill; an agent without it serves only v2.
+	FillVersionsFeature = "qualification-fill-v4"
 )
 
 // Bounds (PROVISIONAL; both languages enforce the same).
@@ -110,6 +128,9 @@ type Challenge struct {
 	IssuedAtUnix    int64  `json:"issued_at_unix"`
 	ExpiresAtUnix   int64  `json:"expires_at_unix"`
 	Fill            Fill   `json:"fill"`
+	// FillVersion is "" (v2) or "v4"; in v4, Fill.BlocksPerSlice counts
+	// 4 KiB blocks.
+	FillVersion string `json:"fill_version,omitempty"`
 	// Openings is how many block indices the validator will open in round
 	// two; the miner frees the fill once it has served that many.
 	Openings     int   `json:"openings"`
@@ -149,6 +170,29 @@ type OpenedBlock struct {
 	Index int      `json:"index"`
 	Block string   `json:"block"`
 	Path  []string `json:"path"`
+}
+
+// OpeningV4 is one opened index of a v4 fill: the block, and for every
+// block but a lane's first its predecessor and its RefsV4 references in
+// order (prev and refs are both null for a lane's first block).
+type OpeningV4 struct {
+	Index int           `json:"index"`
+	Block string        `json:"block"`
+	Path  []string      `json:"path"`
+	Prev  *OpenedBlock  `json:"prev"`
+	Refs  []OpenedBlock `json:"refs"`
+}
+
+// OpeningsV2 is the miner-signed round-two answer to a v4-fill challenge.
+type OpeningsV2 struct {
+	Schema           string      `json:"schema"`
+	ChallengeSHA256  string      `json:"challenge_sha256"`
+	ChallengeID      string      `json:"challenge_id"`
+	ServicePublicKey string      `json:"service_public_key"`
+	Root             string      `json:"root"`
+	RequestSHA256    string      `json:"request_sha256"`
+	Openings         []OpeningV4 `json:"openings"`
+	Signature        string      `json:"signature"`
 }
 
 // Opening is one opened index: the block, and for every block but a lane's
@@ -198,9 +242,12 @@ func (c Challenge) Validate() error {
 	if c.IssuedAtUnix < 1 || c.ExpiresAtUnix <= c.IssuedAtUnix || c.ExpiresAtUnix > c.IssuedAtUnix+MaxWindowSeconds {
 		return bad("window")
 	}
-	f := c.Fill
-	if f.Lanes < 1 || f.Lanes > MaxLanes || f.BlocksPerSlice < MinBlocksPerSlice || f.BlocksPerSlice > MaxFillBlocks ||
-		f.Blocks() > MaxFillBlocks {
+	if c.FillVersion != "" && c.FillVersion != FillVersionV4 {
+		return bad("fill_version")
+	}
+	f, maxBlocks := c.Fill, c.maxFillBlocks()
+	if f.Lanes < 1 || f.Lanes > MaxLanes || f.BlocksPerSlice < MinBlocksPerSlice || f.BlocksPerSlice > maxBlocks ||
+		f.Blocks() > maxBlocks {
 		return bad("fill")
 	}
 	if c.Openings < 1 || c.Openings > MaxOpenings || c.Openings > f.Blocks() {
@@ -210,6 +257,29 @@ func (c Challenge) Validate() error {
 		return bad("payload_bytes")
 	}
 	return nil
+}
+
+// Version is the challenge's fill version: FillVersionV2 or FillVersionV4.
+func (c Challenge) Version() string {
+	if c.FillVersion == "" {
+		return FillVersionV2
+	}
+	return c.FillVersion
+}
+
+func (c Challenge) maxFillBlocks() int {
+	if c.FillVersion == FillVersionV4 {
+		return MaxFillBlocksV4
+	}
+	return MaxFillBlocks
+}
+
+// FillBytes is the fill's size in bytes at the challenge's block size.
+func (c Challenge) FillBytes() int64 {
+	if c.FillVersion == FillVersionV4 {
+		return int64(c.Fill.Blocks()) * BlockSizeV4
+	}
+	return int64(c.Fill.Blocks()) * BlockSize
 }
 
 // ChallengeSHA256 is the lowercase hex SHA-256 of the challenge's canonical
@@ -297,7 +367,7 @@ func (c Commitment) Validate() error {
 func (c Commitment) validateUnsigned() error {
 	if c.Schema != CommitmentSchema || !hex64.MatchString(c.ChallengeSHA256) || !hex64.MatchString(c.ChallengeID) ||
 		!networkName.MatchString(c.Network) || !validHotkey(c.ValidatorHotkey) || !validHotkey(c.MinerHotkey) ||
-		!hex64.MatchString(c.ServicePublicKey) || !hex64.MatchString(c.Root) || c.Blocks < 1 || c.Blocks > MaxFillBlocks ||
+		!hex64.MatchString(c.ServicePublicKey) || !hex64.MatchString(c.Root) || c.Blocks < 1 || c.Blocks > MaxFillBlocksV4 ||
 		c.FillElapsedMS < 0 || c.FillElapsedMS > maxElapsedMS {
 		return reject(CodeCommitmentInvalid, "commitment members")
 	}
@@ -311,7 +381,7 @@ func (r OpeningsRequest) Validate() error {
 		return reject(CodeRequestInvalid, "request members")
 	}
 	for i, index := range r.Indices {
-		if index < 0 || index >= MaxFillBlocks || (i > 0 && index <= r.Indices[i-1]) {
+		if index < 0 || index >= MaxFillBlocksV4 || (i > 0 && index <= r.Indices[i-1]) {
 			return reject(CodeRequestInvalid, "indices must be strictly ascending fill indices")
 		}
 	}
@@ -332,6 +402,74 @@ func validPath(path []string) bool {
 
 func (b OpenedBlock) valid() bool {
 	return b.Index >= 0 && b.Index < MaxFillBlocks && len(b.Block) == blockBase64Length && validPath(b.Path)
+}
+
+func (b OpenedBlock) validV4() bool {
+	return b.Index >= 0 && b.Index < MaxFillBlocksV4 && len(b.Block) == blockBase64LengthV4 && validPath(b.Path)
+}
+
+// Validate checks a v2 openings answer's shape; the signature must be present.
+func (o OpeningsV2) Validate() error {
+	if !hex128.MatchString(o.Signature) {
+		return reject(CodeOpeningsInvalid, "signature must be 128 lowercase hex")
+	}
+	return o.validateUnsigned()
+}
+
+func (o OpeningsV2) validateUnsigned() error {
+	bad := func(detail string) error { return reject(CodeOpeningsInvalid, detail) }
+	if o.Schema != OpeningsSchemaV2 || !hex64.MatchString(o.ChallengeSHA256) || !hex64.MatchString(o.ChallengeID) ||
+		!hex64.MatchString(o.ServicePublicKey) || !hex64.MatchString(o.Root) || !hex64.MatchString(o.RequestSHA256) {
+		return bad("openings members")
+	}
+	if len(o.Openings) < 1 || len(o.Openings) > MaxOpeningsPerRequest {
+		return bad("openings count")
+	}
+	for _, opening := range o.Openings {
+		head := OpenedBlock{Index: opening.Index, Block: opening.Block, Path: opening.Path}
+		if !head.validV4() || (opening.Prev == nil) != (opening.Refs == nil) {
+			return bad("opening shape")
+		}
+		if opening.Prev != nil {
+			if !opening.Prev.validV4() || len(opening.Refs) != RefsV4 {
+				return bad("opening shape")
+			}
+			for _, ref := range opening.Refs {
+				if !ref.validV4() {
+					return bad("opening shape")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// DecodeOpeningsV2 strictly decodes and validates one v2 openings answer.
+func DecodeOpeningsV2(raw []byte) (OpeningsV2, error) {
+	var o OpeningsV2
+	if err := strictDecode(raw, &o); err != nil {
+		return OpeningsV2{}, reject(CodeOpeningsInvalid, err.Error())
+	}
+	return o, o.Validate()
+}
+
+// SignOpeningsV2 fills o.Signature with the miner service key's signature.
+func SignOpeningsV2(o *OpeningsV2, key ed25519.PrivateKey) error {
+	if o == nil || len(key) != ed25519.PrivateKeySize {
+		return reject(CodeOpeningsInvalid, "invalid signing input")
+	}
+	if o.ServicePublicKey != signerKey(key) {
+		return reject(CodeSignerMismatch, "service_public_key is not the signing key")
+	}
+	if err := o.validateUnsigned(); err != nil {
+		return err
+	}
+	signature, err := protocol.SignDomainDocument(OpeningsV2SigningDomain, *o, key)
+	if err != nil {
+		return err
+	}
+	o.Signature = signature
+	return nil
 }
 
 // Validate checks an openings answer's shape; the signature must be present.
@@ -437,40 +575,60 @@ func VerifyCommitment(c Commitment, challenge Challenge, boundServiceKeyHex stri
 	return verifySigner(CommitmentSigningDomain, c, c.ServicePublicKey, c.Signature, boundServiceKeyHex)
 }
 
-// VerifyOpenings accepts o only as the bound miner key's answer to request,
-// under the root of the verified commitment c for challenge, and checks
-// every opening: Merkle paths, reference derivation and G. It is not a
-// qualification signal by itself; use the validator-side driver,
-// which also draws uniform indices after the root, enforces the openings
-// budget and times round two against D2.
-func VerifyOpenings(o Openings, request OpeningsRequest, c Commitment, challenge Challenge, boundServiceKeyHex string) error {
+// openingsHead is the document part both openings schemas share.
+type openingsHead struct {
+	challengeSHA256, challengeID, root, requestSHA256 string
+	indices                                           []int
+}
+
+// verifyOpeningsHead runs every check before the per-opening ones, in the
+// order both languages share: the commitment, the request, the binding of
+// the answer to both and the answer's version.
+func verifyOpeningsHead(validate func() error, head openingsHead, version string, request OpeningsRequest, c Commitment, challenge Challenge, boundServiceKeyHex string) error {
 	if err := VerifyCommitment(c, challenge, boundServiceKeyHex); err != nil {
 		return err
 	}
 	if err := request.Validate(); err != nil {
 		return err
 	}
-	if err := o.Validate(); err != nil {
+	if err := validate(); err != nil {
 		return err
 	}
-	if o.ChallengeSHA256 != c.ChallengeSHA256 || o.ChallengeID != c.ChallengeID || request.ChallengeID != c.ChallengeID ||
-		request.ChallengeSHA256 != c.ChallengeSHA256 {
+	if head.challengeSHA256 != c.ChallengeSHA256 || head.challengeID != c.ChallengeID || request.ChallengeID != c.ChallengeID ||
+		request.ChallengeSHA256 != c.ChallengeSHA256 || challenge.Version() != version {
 		return reject(CodeChallengeMismatch, "openings do not answer the challenge")
 	}
-	if o.Root != c.Root || request.Root != c.Root {
+	if head.root != c.Root || request.Root != c.Root {
 		return reject(CodeRootMismatch, "openings are not under the committed root")
 	}
 	requestDigest, err := RequestSHA256(request)
 	if err != nil {
 		return reject(CodeRequestInvalid, err.Error())
 	}
-	if o.RequestSHA256 != requestDigest || len(o.Openings) != len(request.Indices) {
+	if head.requestSHA256 != requestDigest || len(head.indices) != len(request.Indices) {
 		return reject(CodeUnrequested, "openings answer another request")
 	}
-	for i, opening := range o.Openings {
-		if opening.Index != request.Indices[i] {
+	for i, index := range head.indices {
+		if index != request.Indices[i] {
 			return reject(CodeUnrequested, "opening for an index that was not requested")
 		}
+	}
+	return nil
+}
+
+// VerifyOpenings accepts o only as the bound miner key's answer to request,
+// under the root of the verified commitment c for a v2-fill challenge, and
+// checks every opening: Merkle paths, reference derivation and G. It is not
+// a qualification signal by itself; use the validator-side driver,
+// which also draws uniform indices after the root, enforces the openings
+// budget and times round two against D2.
+func VerifyOpenings(o Openings, request OpeningsRequest, c Commitment, challenge Challenge, boundServiceKeyHex string) error {
+	head := openingsHead{o.ChallengeSHA256, o.ChallengeID, o.Root, o.RequestSHA256, nil}
+	for _, opening := range o.Openings {
+		head.indices = append(head.indices, opening.Index)
+	}
+	if err := verifyOpeningsHead(o.Validate, head, FillVersionV2, request, c, challenge, boundServiceKeyHex); err != nil {
+		return err
 	}
 	if err := verifySigner(OpeningsSigningDomain, o, o.ServicePublicKey, o.Signature, boundServiceKeyHex); err != nil {
 		return err
@@ -479,6 +637,29 @@ func VerifyOpenings(o Openings, request OpeningsRequest, c Commitment, challenge
 	nonce, _ := hex.DecodeString(challenge.Nonce)
 	for _, opening := range o.Openings {
 		if err := verifyOpening(opening, challenge.Fill, nonce, [32]byte(root)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VerifyOpeningsV2 is VerifyOpenings for a v4-fill challenge's answer: the
+// same document checks, then VerifyOpeningV4 for every opening.
+func VerifyOpeningsV2(o OpeningsV2, request OpeningsRequest, c Commitment, challenge Challenge, boundServiceKeyHex string) error {
+	head := openingsHead{o.ChallengeSHA256, o.ChallengeID, o.Root, o.RequestSHA256, nil}
+	for _, opening := range o.Openings {
+		head.indices = append(head.indices, opening.Index)
+	}
+	if err := verifyOpeningsHead(o.Validate, head, FillVersionV4, request, c, challenge, boundServiceKeyHex); err != nil {
+		return err
+	}
+	if err := verifySigner(OpeningsV2SigningDomain, o, o.ServicePublicKey, o.Signature, boundServiceKeyHex); err != nil {
+		return err
+	}
+	root, _ := hex.DecodeString(c.Root)
+	nonce, _ := hex.DecodeString(challenge.Nonce)
+	for _, opening := range o.Openings {
+		if err := VerifyOpeningV4(opening, challenge.Fill, nonce, [32]byte(root)); err != nil {
 			return err
 		}
 	}

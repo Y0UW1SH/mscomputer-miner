@@ -1,0 +1,495 @@
+{
+  "lease_receipt": {
+    "failed": [
+      "capability_unsupported",
+      "egress_firewall_unavailable",
+      "hold_expired",
+      "image_too_large",
+      "image_unavailable",
+      "isolation_unsupported",
+      "lease_expired",
+      "miner_restart",
+      "network_policy_unsupported",
+      "released_before_use",
+      "resources_unsupported",
+      "runtime_start_failed",
+      "secret_delivery_unsupported"
+    ],
+    "refused": [
+      "capacity_exhausted",
+      "hold_expired",
+      "released_before_use",
+      "sandbox_disabled"
+    ]
+  },
+  "op_receipt": {
+    "exec_cancel": {
+      "failed": [
+        "directory_not_empty",
+        "exec_not_found",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "miner_restart",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "op_runtime_failed",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "exec_not_found",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "exec_read": {
+      "failed": [
+        "directory_not_empty",
+        "exec_not_found",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "miner_restart",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "op_runtime_failed",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "exec_not_found",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "exec_run": {
+      "failed": [
+        "directory_not_empty",
+        "exec_limit_exceeded",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "miner_restart",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "op_runtime_failed",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "exec_limit_exceeded",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "exec_start": {
+      "failed": [
+        "directory_not_empty",
+        "exec_limit_exceeded",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "miner_restart",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "op_runtime_failed",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "exec_limit_exceeded",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "file_list": {
+      "failed": [
+        "miner_restart",
+        "op_runtime_failed",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "file_mkdir": {
+      "failed": [
+        "miner_restart",
+        "op_runtime_failed",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "file_read": {
+      "failed": [
+        "miner_restart",
+        "op_runtime_failed",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "file_remove": {
+      "failed": [
+        "miner_restart",
+        "op_runtime_failed",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "file_stat": {
+      "failed": [
+        "miner_restart",
+        "op_runtime_failed",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "file_write": {
+      "failed": [
+        "miner_restart",
+        "op_runtime_failed",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "lease_status": {
+      "failed": [
+        "miner_restart",
+        "op_runtime_failed",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "lease_usage": {
+      "failed": [
+        "miner_restart",
+        "op_runtime_failed",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    },
+    "network_set": {
+      "failed": [
+        "miner_restart",
+        "op_runtime_failed",
+        "sandbox_op_failed",
+        "sandbox_resources_exhausted"
+      ],
+      "refused": [
+        "directory_not_empty",
+        "file_too_large",
+        "lease_expired",
+        "lease_not_running",
+        "network_change_unsupported",
+        "network_policy_stale",
+        "no_space",
+        "offset_mismatch",
+        "op_deadline_exceeded",
+        "ops_unsupported",
+        "path_exists",
+        "path_not_directory",
+        "path_not_file",
+        "path_not_found",
+        "path_refused",
+        "permission_denied",
+        "released",
+        "sandbox_disabled",
+        "sandbox_exited"
+      ],
+      "timed_out": [
+        "op_deadline_exceeded"
+      ]
+    }
+  }
+}

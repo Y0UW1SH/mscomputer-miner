@@ -129,7 +129,7 @@ func VerifyEdgeRuntimeRequest(received EdgeRuntimeRequest, header string, key ed
 	if age > int64(EdgeRequestFreshness) || -age > int64(EdgeRequestFutureSkew) {
 		return EdgeAuthorization{}, errors.New("edge_authorization_stale")
 	}
-	if len(key) != ed25519.PublicKeySize {
+	if !TrustedEd25519PublicKey(key) {
 		return EdgeAuthorization{}, errors.New("edge_authorization_invalid")
 	}
 	message, err := EdgeRuntimeRequestMessage(received)

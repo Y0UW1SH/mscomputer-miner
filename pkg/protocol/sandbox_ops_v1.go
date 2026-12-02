@@ -314,6 +314,9 @@ func (r SandboxOpReceiptV1) validateUnsigned() error {
 		if !execOp && r.Stage == sandbox.OpStageTimedOut && *r.ErrorCode != sandbox.OpCodeDeadline {
 			return errors.New("timed out file op must report op_deadline_exceeded")
 		}
+		if !sandbox.OpErrorCodeAllowed(r.Op, r.Stage, *r.ErrorCode) {
+			return errors.New("op receipt error_code does not answer its op and stage")
+		}
 	}
 	fileInfo := (r.Op == sandbox.OpFileWrite || r.Op == sandbox.OpFileStat || r.Op == sandbox.OpFileMkdir) && r.Stage == sandbox.OpStageCompleted
 	if fileInfo != (r.File != nil) {

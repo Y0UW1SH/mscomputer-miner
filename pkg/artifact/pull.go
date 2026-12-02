@@ -259,12 +259,23 @@ func (s PullStore) resolve(ctx context.Context, client *http.Client, settings s3
 		return "", classified, resp.Header.Get("Retry-After")
 	}
 	location, err := url.Parse(resp.Header.Get("Location"))
-	suffix := s.LocationHostSuffix
 	if err != nil || location.Scheme != "https" || location.Host == "" || location.User != nil || location.Fragment != "" ||
-		(suffix != "" && location.Hostname() != strings.TrimPrefix(suffix, ".") && !strings.HasSuffix(location.Hostname(), suffix)) {
+		!locationHostAllowed(location.Hostname(), s.LocationHostSuffix) {
 		return "", &S3Error{Operation: "resolve", Key: key, Kind: S3ErrorUnexpected, StatusCode: resp.StatusCode}, ""
 	}
 	return location.String(), nil, ""
+}
+
+// locationHostAllowed matches whole DNS labels: suffix "example.com" or
+// ".example.com" admits example.com and a.example.com, never badexample.com.
+// An empty suffix admits any host.
+func locationHostAllowed(host, suffix string) bool {
+	domain := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(suffix, "."), "."))
+	if domain == "" {
+		return suffix == ""
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
 // httpClient never follows redirects itself, so gateway headers are never

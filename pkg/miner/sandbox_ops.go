@@ -119,6 +119,43 @@ type sandboxOps struct {
 	bytes    int
 	outcomes map[string]*opOutcome
 	execs    map[string]*opExec
+	// leases is each lease's share of inflight, bytes and outcomes, so one
+	// lease (one tenant) cannot take every slot from the others, the
+	// validator's own sandboxes among them.
+	leases map[string]*leaseOpsUse
+}
+
+// leaseOpsUse is one lease's part of the in-flight and outcome bounds.
+type leaseOpsUse struct {
+	inflight, bytes, outcomes int
+}
+
+// leaseShare is the part of a host-wide bound n one lease may hold: a
+// quarter, rounded up, but at least min(n, 4), so a small bound still lets
+// one lease run a few ops at once.
+func leaseShare(n int) int {
+	return min(n, max((n+3)/4, 4))
+}
+
+// leaseUse returns leaseID's usage record, creating it. The caller holds mu.
+func (o *sandboxOps) leaseUse(leaseID string) *leaseOpsUse {
+	if o.leases == nil {
+		o.leases = map[string]*leaseOpsUse{}
+	}
+	use := o.leases[leaseID]
+	if use == nil {
+		use = &leaseOpsUse{}
+		o.leases[leaseID] = use
+	}
+	return use
+}
+
+// forgetIdle drops leaseID's record once it holds nothing. The caller holds
+// mu.
+func (o *sandboxOps) forgetIdle(leaseID string) {
+	if use := o.leases[leaseID]; use != nil && *use == (leaseOpsUse{}) {
+		delete(o.leases, leaseID)
+	}
 }
 
 // opOutcome is the answer of one mutating file op, kept until its request
@@ -264,21 +301,35 @@ func (l *SandboxLane) durableErr(ctx context.Context, err error) error {
 	return err
 }
 
-// reserve takes an in-flight slot for one op; it fails at the in-flight bound.
-func (o *sandboxOps) reserve(bytes int) (func(), bool) {
+// reserve takes an in-flight slot for one op of leaseID; it fails at the
+// host-wide in-flight bound and at the lease's share of it (leaseShare of
+// the op count and of the bytes; a lease's first op is held only to the
+// host-wide byte bound, so one large op always fits).
+func (o *sandboxOps) reserve(leaseID string, bytes int) (func(), bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.inflight >= o.config.MaxInFlight || o.bytes+bytes > o.config.MaxInFlightBytes {
 		return nil, false
 	}
+	use := o.leaseUse(leaseID)
+	if use.inflight >= leaseShare(o.config.MaxInFlight) ||
+		(use.inflight > 0 && use.bytes+bytes > leaseShare(o.config.MaxInFlightBytes)) {
+		o.forgetIdle(leaseID)
+		return nil, false
+	}
 	o.inflight++
 	o.bytes += bytes
+	use.inflight++
+	use.bytes += bytes
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			o.mu.Lock()
 			o.inflight--
 			o.bytes -= bytes
+			use.inflight--
+			use.bytes -= bytes
+			o.forgetIdle(leaseID)
 			o.mu.Unlock()
 		})
 	}, true
@@ -344,7 +395,7 @@ func (l *SandboxLane) Op(ctx context.Context, r protocol.SandboxOpRequestV1, pay
 		}
 		return receipt, nil, nil
 	}
-	release, ok := ops.reserve(opBytes(r))
+	release, ok := ops.reserve(r.LeaseID, opBytes(r))
 	if !ok {
 		// No durable replay decision was made. Even an exec_start may be
 		// a resend of an already-running exec whose receipt was lost, so
@@ -673,6 +724,12 @@ func (o *sandboxOps) outcome(opID, leaseID string) (*opOutcome, bool, bool) {
 	if len(o.outcomes) >= o.config.MaxOutcomes {
 		return nil, false, false
 	}
+	use := o.leaseUse(leaseID)
+	if use.outcomes >= leaseShare(o.config.MaxOutcomes) {
+		o.forgetIdle(leaseID)
+		return nil, false, false
+	}
+	use.outcomes++
 	created := &opOutcome{leaseID: leaseID, done: make(chan struct{})}
 	o.outcomes[opID] = created
 	return created, true, true
@@ -684,18 +741,29 @@ func (o *sandboxOps) settle(opID string, outcome *opOutcome, receipt *protocol.S
 	o.mu.Lock()
 	outcome.receipt = receipt
 	if receipt == nil {
-		delete(o.outcomes, opID)
+		o.dropOutcome(opID, outcome)
 	} else {
 		outcome.timer = time.AfterFunc(max(keep, 0), func() {
 			o.mu.Lock()
-			if o.outcomes[opID] == outcome {
-				delete(o.outcomes, opID)
-			}
+			o.dropOutcome(opID, outcome)
 			o.mu.Unlock()
 		})
 	}
 	o.mu.Unlock()
 	close(outcome.done)
+}
+
+// dropOutcome forgets outcome if it is still opID's, returning its lease's
+// share. The caller holds mu.
+func (o *sandboxOps) dropOutcome(opID string, outcome *opOutcome) {
+	if o.outcomes[opID] != outcome {
+		return
+	}
+	delete(o.outcomes, opID)
+	if use := o.leases[outcome.leaseID]; use != nil {
+		use.outcomes--
+		o.forgetIdle(outcome.leaseID)
+	}
 }
 
 // runFileOp performs one admitted file op through the helper within the 30 s

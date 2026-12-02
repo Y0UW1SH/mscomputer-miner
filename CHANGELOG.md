@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.4.0
+
+Required update; older versions will be phased out.
+
+- Qualification: support for the next version of the qualification checks.
+- Axon hardening: stricter handling of incoming requests, with per-source
+  limits.
+- Optional axon firewall (default off): set `MC_AXON_ALLOW_CIDRS` in
+  `miner.env` and run `install.sh enable` to accept axon traffic only from
+  the listed CIDRs (loopback is always allowed; the direct-files port stays
+  open). Only use it if you know every validator and edge address; empty it
+  and run `enable` again to remove it.
+- Sandbox and receipt fixes: reliability and security fixes for customer
+  sandboxes and response receipts.
+- Neuron: safer startup checks before reporting ready.
+- Installer: every installed component (agent, observer, ops helper, axon
+  wheel, Python lock) is verified against the signed release digests;
+  upgrades name the release with `MC_INSTALL_REF` and
+  `MC_INSTALL_SHA256SUMS`. `miner.env` owner and mode are checked. Builds
+  use Go 1.24.11.
+
 ## v0.3.0
 
 - Docker-capable sandboxes come with nested Docker address pools preset, so

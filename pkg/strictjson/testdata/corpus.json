@@ -1,0 +1,112 @@
+{
+ "comment": "Shared strict-decode corpus: Go pkg/strictjson and Python mscomputer_subnet.strict_json must report exactly these findings (kind, path) in order.",
+ "cases": [
+  {
+   "name": "clean",
+   "raw": "{\"a\":1,\"b\":{\"c\":[1,2,{\"d\":\"x\"}]},\"t\":\"2026-11-26T09:53:00Z\",\"u\":\"2026-11-26T09:53:00.123456789Z\"}",
+   "findings": []
+  },
+  {
+   "name": "duplicate_top",
+   "raw": "{\"a\":1,\"a\":2}",
+   "findings": [
+    [
+     "duplicate_key",
+     "$.a"
+    ]
+   ]
+  },
+  {
+   "name": "duplicate_nested",
+   "raw": "{\"x\":{\"k\":\"v\",\"k\":\"w\"}}",
+   "findings": [
+    [
+     "duplicate_key",
+     "$.x.k"
+    ]
+   ]
+  },
+  {
+   "name": "case_variant",
+   "raw": "{\"lease_id\":\"a\",\"Lease_ID\":\"b\"}",
+   "findings": [
+    [
+     "case_variant_key",
+     "$.Lease_ID"
+    ]
+   ]
+  },
+  {
+   "name": "null_member",
+   "raw": "{\"a\":null}",
+   "findings": [],
+   "comment": "nulls are legitimate wire values; only the typed re-encode compare (Go) checks them"
+  },
+  {
+   "name": "null_in_array",
+   "raw": "{\"a\":[1,null]}",
+   "findings": [],
+   "comment": "nulls are legitimate wire values; only the typed re-encode compare (Go) checks them"
+  },
+  {
+   "name": "top_level_null",
+   "raw": "null",
+   "findings": []
+  },
+  {
+   "name": "ts_lower_t",
+   "raw": "{\"t\":\"2026-11-26t09:53:00Z\"}",
+   "findings": [
+    [
+     "timestamp_spelling",
+     "$.t"
+    ]
+   ]
+  },
+  {
+   "name": "ts_lower_z",
+   "raw": "{\"t\":\"2026-11-26T09:53:00z\"}",
+   "findings": [
+    [
+     "timestamp_spelling",
+     "$.t"
+    ]
+   ]
+  },
+  {
+   "name": "ts_offset_zero",
+   "raw": "{\"t\":\"2026-11-26T09:53:00+00:00\"}",
+   "findings": [
+    [
+     "timestamp_spelling",
+     "$.t"
+    ]
+   ]
+  },
+  {
+   "name": "ts_offset",
+   "raw": "{\"t\":\"2026-11-26T11:53:00.5+02:00\"}",
+   "findings": [
+    [
+     "timestamp_spelling",
+     "$.t"
+    ]
+   ]
+  },
+  {
+   "name": "not_timestamp",
+   "raw": "{\"t\":\"2026-11-26\",\"s\":\"hello T Z\"}",
+   "findings": []
+  },
+  {
+   "name": "multiple",
+   "raw": "{\"a\":1,\"a\":null}",
+   "findings": [
+    [
+     "duplicate_key",
+     "$.a"
+    ]
+   ]
+  }
+ ]
+}

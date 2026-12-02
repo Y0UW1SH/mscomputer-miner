@@ -101,8 +101,8 @@ func TestSubnetBindingRejectsUnsafeOrNoncanonicalAxonURL(t *testing.T) {
 	base := SubnetBinding{
 		Network: "test", ValidatorHotkey: "validator", MinerHotkey: "miner", MinerAxonURL: "https://8.8.8.8:8091",
 		MinerTransport: "https", MinerTLSCertificateSHA256: &pin, ChainBlock: 1, ExpiresAtBlock: 2,
-		ValidatorServicePublicKey: hex.EncodeToString(make([]byte, ed25519.PublicKeySize)),
-		MinerServicePublicKey:     hex.EncodeToString(make([]byte, ed25519.PublicKeySize)),
+		ValidatorServicePublicKey: hex.EncodeToString(ed25519.NewKeyFromSeed(make([]byte, 32)).Public().(ed25519.PublicKey)),
+		MinerServicePublicKey:     hex.EncodeToString(ed25519.NewKeyFromSeed(make([]byte, 32)).Public().(ed25519.PublicKey)),
 	}
 	for _, raw := range []string{
 		"http://8.8.8.8:8091", "https://user@8.8.8.8:8091", "https://8.8.8.8:8091/",

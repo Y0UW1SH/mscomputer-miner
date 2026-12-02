@@ -46,13 +46,15 @@ const (
 )
 
 type engineImage struct {
-	ID           string
-	RepoDigests  []string
-	Os, Arch     string
-	Size         int64
-	Volumes      map[string]any
-	Entrypoint   []string
-	Cmd          []string
+	ID          string
+	RepoDigests []string
+	Os, Arch    string
+	Size        int64
+	Volumes     map[string]any
+	Entrypoint  []string
+	Cmd         []string
+	// Labels are the image configuration's labels, in its inspection.
+	Labels       map[string]string
 	PullStatus   int
 	PullMessages []string
 	// PullDrop closes the connection before the engine answers the pull;
@@ -93,6 +95,9 @@ type fakeEngine struct {
 	// applied rewrites a container after creation, standing in for an
 	// engine that did not apply what it was asked.
 	applied func(*engineContainer)
+	// imageLabels stands in for labels the image itself carries, which
+	// the engine merges under the request's labels.
+	imageLabels map[string]string
 	// started rewrites a container after start and inspected after each
 	// inspection, standing in for a workload that exits.
 	started, inspected func(*engineContainer)
@@ -264,12 +269,15 @@ func (e *fakeEngine) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(w, 200, map[string]any{"Id": image.ID, "RepoDigests": image.RepoDigests, "Os": image.Os, "Architecture": image.Arch,
-			"Size": image.Size, "Config": map[string]any{"Volumes": image.Volumes, "Entrypoint": image.Entrypoint, "Cmd": image.Cmd}})
+			"Size": image.Size, "Config": map[string]any{"Volumes": image.Volumes, "Entrypoint": image.Entrypoint, "Cmd": image.Cmd, "Labels": image.Labels}})
 	case r.Method == http.MethodDelete && strings.HasPrefix(p, "/images/"):
 		if !e.hold(r, e.imageRemovalDelay) {
 			return
 		}
 		id := strings.TrimPrefix(p, "/images/")
+		if image, ok := e.catalog[id]; ok {
+			id = image.ID
+		}
 		if _, ok := e.images[id]; !ok {
 			reply(w, 404, map[string]string{"message": "No such image"})
 			return
@@ -327,6 +335,9 @@ func (e *fakeEngine) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		e.created = append(e.created, body)
 		labels := map[string]string{}
+		for key, value := range e.imageLabels {
+			labels[key] = value
+		}
 		for key, value := range body["Labels"].(map[string]any) {
 			labels[key] = value.(string)
 		}
@@ -1029,6 +1040,10 @@ func TestCreateRefusesWhatItCannotEnforce(t *testing.T) {
 		}, code: "image_unavailable"},
 		{name: "progress stream ends before the pull completes", image: func(i *engineImage) { i.PullMessages = i.PullMessages[:1] }, code: "image_unavailable"},
 		{name: "daemon gives no answer to the pull", image: func(i *engineImage) { i.PullDrop = true }, fault: "docker engine POST /images/create"},
+		// The tenant's image configuration sizes the engine's inspection.
+		{name: "image metadata exceeds the inspection bound", image: func(i *engineImage) {
+			i.Labels = map[string]string{"pad": strings.Repeat("A", maxEngineResponseBytes)}
+		}, code: "image_unavailable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			h := newHost(t)

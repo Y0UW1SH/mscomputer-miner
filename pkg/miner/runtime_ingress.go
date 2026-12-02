@@ -182,6 +182,13 @@ func (a *Agent) authorizeEdgeRuntimeRequest(req *http.Request, endpointID string
 // under the addressed endpoint's validator service key, and consumes its
 // nonce. Every workload kind shares it.
 func (a *Agent) verifyEdgeRequest(req *http.Request, endpointID, header string, validatorKey ed25519.PublicKey) error {
+	// A header that cannot verify (malformed or outside the freshness
+	// window) is refused before the body is read.
+	if early, err := organic.ParseEdgeAuthorization(header); err != nil {
+		return err
+	} else if age := time.Since(time.Unix(0, early.Timestamp)); age > organic.EdgeRequestFreshness || -age > organic.EdgeRequestFutureSkew {
+		return errors.New("edge_authorization_stale")
+	}
 	body, err := readRuntimeRequestBody(req)
 	if err != nil {
 		return errors.New("runtime request body is unreadable or exceeds the limit")

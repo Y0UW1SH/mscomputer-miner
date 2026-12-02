@@ -21,6 +21,7 @@ Commands:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import posixpath
 import re
@@ -394,13 +395,47 @@ def data_fs_floor_mib(aggregate: dict[str, int], image_cap_mib: int) -> int:
     )
 
 
+# Mirror of the Go egress minimums (pkg/sandboxhost/tenant_egress.go).
+MIN_EGRESS_BANDWIDTH_MBIT = 10
+MIN_EGRESS_NEW_CONNS_PER_SECOND = 10
+MIN_EGRESS_DENY_BITS = 8
+MAX_EGRESS_DENY_ADDRESSES = 16 << 24
+
+
+def check_egress_usable(egress: dict[str, Any]) -> None:
+    """Mirror of ProfileEgress.CheckEgressUsable: limits at least the
+    minimums, extra deny prefixes no wider than /8 and covering at most 16 /8s
+    together, none covering a resolver."""
+
+    def fail(reason: str) -> None:
+        raise ReportError("the sandbox standard requires usable tenant egress: " + reason)
+
+    if egress["bandwidth_mbit"] < MIN_EGRESS_BANDWIDTH_MBIT:
+        fail(f"egress bandwidth_mbit is below {MIN_EGRESS_BANDWIDTH_MBIT}")
+    if egress["new_conns_per_second"] < MIN_EGRESS_NEW_CONNS_PER_SECOND:
+        fail(f"egress new_conns_per_second is below {MIN_EGRESS_NEW_CONNS_PER_SECOND}")
+    resolvers = [ipaddress.IPv4Address(server) for server in egress["dns"]]
+    total = 0
+    for entry in egress["deny_cidrs"]:
+        prefix = ipaddress.IPv4Network(entry, strict=True)
+        if prefix.prefixlen < MIN_EGRESS_DENY_BITS:
+            fail(f"egress deny_cidrs entry {entry} is wider than /{MIN_EGRESS_DENY_BITS}")
+        total += prefix.num_addresses
+        for resolver in resolvers:
+            if resolver in prefix:
+                fail(f"egress deny_cidrs entry {entry} covers resolver {resolver}")
+    if total > MAX_EGRESS_DENY_ADDRESSES:
+        fail(f"egress deny_cidrs cover more than {MAX_EGRESS_DENY_ADDRESSES} addresses")
+
+
 def check_standard(profile: dict[str, Any], image_cap_mib: int = MAX_TENANT_IMAGE_MIB) -> None:
     """Mirror of Profile.CheckStandard: a valid profile that every sandbox
     miner must also meet (tenant egress; image_max_mib restating the
-    network-wide cap; the capacity floor; the data fs floor)."""
+    network-wide cap; the capacity floor; the data fs floor; usable egress)."""
     check_profile(profile)
     if "egress" not in profile:
         raise ReportError("the sandbox standard requires tenant egress: the host profile has no egress section")
+    check_egress_usable(profile["egress"])
     aggregate = profile["aggregate"]
     if aggregate["image_max_mib"] != image_cap_mib:
         raise ReportError(

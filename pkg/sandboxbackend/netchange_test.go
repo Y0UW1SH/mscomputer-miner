@@ -6,6 +6,7 @@ package sandboxbackend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -170,5 +171,24 @@ func TestSetNetworkRefusesAndFailsClosed(t *testing.T) {
 	loadedTenantAllowlistPairs = read
 	if got := lastLoad(h); strings.Contains(got, "0.0.0.0/0") || strings.Contains(got, "140.82.112.0/20") {
 		t.Fatalf("after a failed change the sandbox may reach %s", got)
+	}
+}
+
+// A network_set whose allowlist names an IPv6 or an overlapping prefix is
+// verified against what the set can hold (collapsed IPv4, as at create),
+// not failed as a runtime fault after the verify bound.
+func TestSetNetworkVerifiesCollapsedIPv4(t *testing.T) {
+	_, b, _ := netHost(t)
+	lease := allowLease(11, "192.0.2.0/24")
+	id := protocol.SandboxLeaseIDV1(lease)
+	if err := b.Create(context.Background(), instanceOf(lease), lease); err != nil {
+		t.Fatal(err)
+	}
+	policy := sandbox.NetworkPolicy{Mode: sandbox.NetworkAllowlist, Allow: []string{"198.51.100.0/24", "198.51.100.128/25", "2001:db8::/32"}}
+	if err := b.SetNetwork(context.Background(), instanceOf(lease), id, time.Now(), policy); err != nil {
+		t.Fatalf("set = %v", err)
+	}
+	if got := lastPairs(t, allowlistMAC(id)); fmt.Sprint(got) != "[1.1.1.1/32 8.8.8.8/32 198.51.100.0/24]" {
+		t.Fatalf("pairs %v", got)
 	}
 }

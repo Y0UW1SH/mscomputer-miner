@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/misscomputer/mscomputer-miner/pkg/organic"
 )
 
 // SubnetBinding is signed as part of both the assignment ticket and receipt.
@@ -160,7 +162,7 @@ func ValidateSubnetBinding(binding *SubnetBinding) error {
 		return errors.New("subnet network and hotkeys are required")
 	}
 	if !validPublicKeyHex(binding.ValidatorServicePublicKey) || !validPublicKeyHex(binding.MinerServicePublicKey) {
-		return errors.New("subnet service public keys must be lowercase 32-byte hex")
+		return errors.New("subnet service public keys must be lowercase 32-byte hex, not small-order")
 	}
 	if binding.MinerAxonURL == "" {
 		return errors.New("subnet miner axon URL is required")
@@ -237,7 +239,7 @@ func validSHA256Hex(value string) bool {
 
 func validPublicKeyHex(value string) bool {
 	decoded, err := hex.DecodeString(value)
-	return err == nil && len(value) == ed25519.PublicKeySize*2 && len(decoded) == ed25519.PublicKeySize && value == hex.EncodeToString(decoded)
+	return err == nil && len(value) == ed25519.PublicKeySize*2 && value == hex.EncodeToString(decoded) && organic.TrustedEd25519PublicKey(decoded)
 }
 
 // VerifyBoundTicket prevents cross-subnet, cross-hotkey, stale-block, and UID

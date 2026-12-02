@@ -243,7 +243,8 @@ func ReceiptHeaderValue(value string) string {
 func receiptCDNCookie(value string) bool {
 	name, _, _ := strings.Cut(value, "=")
 	name, _, _ = strings.Cut(name, ";")
-	name = strings.ToLower(strings.TrimSpace(name))
+	// ASCII-only trim and case fold, byte for byte what Python does.
+	name = asciiLower(strings.Trim(name, " \t\n\v\f\r"))
 	if receiptCDNCookies[name] {
 		return true
 	}
@@ -256,16 +257,18 @@ func receiptCDNCookie(value string) bool {
 }
 
 // ReceiptHeaderSHA256 is the leaf's response_header_sha256 (receipts v2):
-// ResponseHeaderSHA256 over the (lower-cased name, ReceiptHeaderValue)
-// pairs whose name is in the committed set, minus CDN-added cookies, in
-// their original order within a name. The miner digests the application's
-// headers at its digest point; the edge digests the headers as received,
-// before any of its own header mutations. Both sides get the same digest
-// whatever the transport trimmed or added outside the committed set.
-func ReceiptHeaderSHA256(headers [][2]string) ([32]byte, error) {
+// SHA-256 of ReceiptHeaderCanonical over the (lower-cased name,
+// ReceiptHeaderValue) pairs whose name is in the committed set, minus
+// CDN-added cookies, in their original order within a name. The miner
+// digests the application's headers at its digest point; the edge digests
+// the headers as received, before any of its own header mutations. Both
+// sides get the same digest whatever the transport trimmed or added outside
+// the committed set. It cannot fail: every byte string has one encoding, so
+// a leaf never carries a placeholder digest.
+func ReceiptHeaderSHA256(headers [][2]string) [32]byte {
 	kept := make([][2]string, 0, len(headers))
 	for _, header := range headers {
-		name := strings.ToLower(header[0])
+		name := asciiLower(header[0])
 		if !receiptCommittedHeaders[name] {
 			continue
 		}
@@ -275,18 +278,100 @@ func ReceiptHeaderSHA256(headers [][2]string) ([32]byte, error) {
 		}
 		kept = append(kept, [2]string{name, value})
 	}
-	var out [32]byte
-	encoded, err := ResponseHeaderSHA256(kept)
-	if err != nil {
-		return out, err
+	sort.SliceStable(kept, func(i, j int) bool { return kept[i][0] < kept[j][0] })
+	return sha256.Sum256(ReceiptHeaderCanonical(kept))
+}
+
+// ReceiptHeaderCanonical is the byte-level encoding the receipt header
+// digest hashes: a compact JSON array of [name, value] arrays in the given
+// order. Names and values are taken as raw bytes, never as UTF-8: '"' and
+// '\\' are backslash-escaped, \b \f \n \r \t use their short escapes, every
+// other byte below 0x20 or above 0x7f is written as \u00xx (lower-case hex)
+// and every other byte, 0x7f included, is copied. For ASCII input this is
+// byte-for-byte the canonical JSON receipts v2 hashed before
+// (the Go encoding v0.3.0 miners hash; Python now mirrors it, 0x7f too),
+// so honest digests over ASCII headers are unchanged. Before this encoding
+// a non-ASCII committed value had no Go encoding and the miner left a zero
+// digest; see ReceiptHeadersNeedByteEncoding. Python mirrors it in
+// response_receipts.receipt_header_canonical.
+func ReceiptHeaderCanonical(pairs [][2]string) []byte {
+	const hexDigits = "0123456789abcdef"
+	out := make([]byte, 0, 64)
+	out = append(out, '[')
+	for index, pair := range pairs {
+		if index > 0 {
+			out = append(out, ',')
+		}
+		out = append(out, '[')
+		for field, text := range pair {
+			if field > 0 {
+				out = append(out, ',')
+			}
+			out = append(out, '"')
+			for i := 0; i < len(text); i++ {
+				switch c := text[i]; {
+				case c == '"' || c == '\\':
+					out = append(out, '\\', c)
+				case c == '\b':
+					out = append(out, '\\', 'b')
+				case c == '\f':
+					out = append(out, '\\', 'f')
+				case c == '\n':
+					out = append(out, '\\', 'n')
+				case c == '\r':
+					out = append(out, '\\', 'r')
+				case c == '\t':
+					out = append(out, '\\', 't')
+				case c < 0x20 || c > 0x7f:
+					out = append(out, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xf])
+				default:
+					out = append(out, c)
+				}
+			}
+			out = append(out, '"')
+		}
+		out = append(out, ']')
 	}
-	_, err = hex.Decode(out[:], []byte(encoded))
-	return out, err
+	return append(out, ']')
+}
+
+// ReceiptHeadersNeedByteEncoding reports whether a committed header value
+// has a byte above 0x7f. A miner built before ReceiptHeaderCanonical could
+// not digest such a response and left the leaf's header digest all zero.
+func ReceiptHeadersNeedByteEncoding(header map[string][]string) bool {
+	for name, values := range header {
+		if !receiptCommittedHeaders[asciiLower(name)] {
+			continue
+		}
+		for _, value := range values {
+			for i := 0; i < len(value); i++ {
+				if value[i] > 0x7f {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func asciiLower(value string) string {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; c >= 'A' && c <= 'Z' {
+			out := []byte(value)
+			for j := i; j < len(out); j++ {
+				if out[j] >= 'A' && out[j] <= 'Z' {
+					out[j] += 'a' - 'A'
+				}
+			}
+			return string(out)
+		}
+	}
+	return value
 }
 
 // ReceiptHTTPHeaderSHA256 is ReceiptHeaderSHA256 over every (name, value)
 // of a header map. The miner and the edge both digest through it.
-func ReceiptHTTPHeaderSHA256(header map[string][]string) ([32]byte, error) {
+func ReceiptHTTPHeaderSHA256(header map[string][]string) [32]byte {
 	var pairs [][2]string
 	for name, values := range header {
 		for _, value := range values {
@@ -335,7 +420,7 @@ func VerifyReceiptPull(request EdgeRuntimeRequest, value string, key ed25519.Pub
 		return err
 	}
 	signature, err := hex.DecodeString(value)
-	if err != nil || !signaturePattern.MatchString(value) || len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, message, signature) {
+	if err != nil || !signaturePattern.MatchString(value) || !TrustedEd25519PublicKey(key) || !ed25519.Verify(key, message, signature) {
 		return errors.New("receipt_pull_authorization_invalid")
 	}
 	return nil
@@ -495,7 +580,7 @@ func SignResponseReceiptBatch(b *ResponseReceiptBatch, key ed25519.PrivateKey) e
 // VerifyResponseReceiptBatch checks the signature under the expected
 // published miner service key; the batch must name that same key.
 func VerifyResponseReceiptBatch(b ResponseReceiptBatch, key ed25519.PublicKey) error {
-	if len(key) != ed25519.PublicKeySize || b.MinerServiceKey != hex.EncodeToString(key) || b.SignatureHex == "" {
+	if !TrustedEd25519PublicKey(key) || b.MinerServiceKey != hex.EncodeToString(key) || b.SignatureHex == "" {
 		return errors.New("receipt_batch_key_mismatch")
 	}
 	message, err := ResponseReceiptBatchMessage(b)

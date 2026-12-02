@@ -72,10 +72,7 @@ func TestReceiptHeaderDigestSurvivesGoWireAndCDNFront(t *testing.T) {
 		h.Add("Set-Cookie", "theme=dark")
 		h.Set("Etag", `"v1"`)
 		h.Set("X-App", "1")
-		digest, err := ReceiptHTTPHeaderSHA256(h)
-		if err != nil {
-			t.Error(err)
-		}
+		digest := ReceiptHTTPHeaderSHA256(h)
 		digests <- digest
 		w.WriteHeader(http.StatusFound)
 		_, _ = io.WriteString(w, "body")
@@ -99,16 +96,13 @@ func TestReceiptHeaderDigestSurvivesGoWireAndCDNFront(t *testing.T) {
 		len(header.Values("Set-Cookie")) != 4 || !strings.HasPrefix(header.Get("Etag"), "W/") {
 		t.Fatalf("transport did not trim values or add CDN headers: content-type %q, headers %v", got, header)
 	}
-	received, err := ReceiptHTTPHeaderSHA256(header)
-	if err != nil {
-		t.Fatal(err)
-	}
+	received := ReceiptHTTPHeaderSHA256(header)
 	if received != sent {
 		t.Fatalf("honest response mismatched after Go wire normalisation and CDN front: %v", header)
 	}
 	for _, tamper := range []string{"type", "cookie", "location"} {
 		header, sent := get("tamper=" + tamper)
-		received, _ := ReceiptHTTPHeaderSHA256(header)
+		received := ReceiptHTTPHeaderSHA256(header)
 		if received == sent {
 			t.Fatalf("committed header change %q did not change the receipt header digest", tamper)
 		}
@@ -124,34 +118,34 @@ func TestReceiptHeaderValueIsIdempotentAndCommittedSetIsExplicit(t *testing.T) {
 		}
 	}
 	base := [][2]string{{"Content-Type", "text/plain"}, {"Set-Cookie", "sid=1"}}
-	want, _ := ReceiptHeaderSHA256(base)
+	want := ReceiptHeaderSHA256(base)
 	for _, ignored := range [][2]string{{"Date", "x"}, {"Server", "x"}, {"Cache-Control", "no-store"}, {"Etag", "\"x\""},
 		{"Vary", "x"}, {"Cf-Ray", "x"}, {"X-Ms-Reserved-Answer", "x"}, {"Set-Cookie", "__cf_bm=x"},
 		{"Set-Cookie", " cf_clearance=x"}, {"Set-Cookie", "__cflb=x"}, {"Set-Cookie", "_cfuvid=x"}} {
-		if got, _ := ReceiptHeaderSHA256(append(append([][2]string(nil), base...), ignored)); got != want {
+		if got := ReceiptHeaderSHA256(append(append([][2]string(nil), base...), ignored)); got != want {
 			t.Fatalf("%v must not enter the receipt header digest", ignored)
 		}
 	}
 	for _, appCookie := range []string{"cf_session=x", "_cfg=x", "__cfx=x", "cfuvid=x", "__cfseq=x", "sid=x"} {
-		if got, _ := ReceiptHeaderSHA256(append(append([][2]string(nil), base...), [2]string{"Set-Cookie", appCookie})); got == want {
+		if got := ReceiptHeaderSHA256(append(append([][2]string(nil), base...), [2]string{"Set-Cookie", appCookie})); got == want {
 			t.Fatalf("application cookie %q must stay committed", appCookie)
 		}
 	}
 	for _, cdnCookie := range []string{"__cfseq-abc=1", "cf_chl_rc_ni=1", "__CF_BM=1", "cf_use_ob=0", "__cfwaitingroom=x"} {
-		if got, _ := ReceiptHeaderSHA256(append(append([][2]string(nil), base...), [2]string{"Set-Cookie", cdnCookie})); got != want {
+		if got := ReceiptHeaderSHA256(append(append([][2]string(nil), base...), [2]string{"Set-Cookie", cdnCookie})); got != want {
 			t.Fatalf("CDN cookie %q must not enter the digest", cdnCookie)
 		}
 	}
 	for name := range receiptCommittedHeaders {
-		if got, _ := ReceiptHeaderSHA256(append(append([][2]string(nil), base...), [2]string{name, "v"})); got == want {
+		if got := ReceiptHeaderSHA256(append(append([][2]string(nil), base...), [2]string{name, "v"})); got == want {
 			t.Fatalf("committed header %s does not enter the digest", name)
 		}
 	}
-	if got, _ := ReceiptHeaderSHA256([][2]string{{"Set-Cookie", "sid=1"}, {"Content-Type", "text/plain"}}); got != want {
+	if got := ReceiptHeaderSHA256([][2]string{{"Set-Cookie", "sid=1"}, {"Content-Type", "text/plain"}}); got != want {
 		t.Fatal("order across names must not matter")
 	}
-	swapped, _ := ReceiptHeaderSHA256([][2]string{{"Content-Type", "text/plain"}, {"Set-Cookie", "a=1"}, {"Set-Cookie", "b=2"}})
-	ordered, _ := ReceiptHeaderSHA256([][2]string{{"Content-Type", "text/plain"}, {"Set-Cookie", "b=2"}, {"Set-Cookie", "a=1"}})
+	swapped := ReceiptHeaderSHA256([][2]string{{"Content-Type", "text/plain"}, {"Set-Cookie", "a=1"}, {"Set-Cookie", "b=2"}})
+	ordered := ReceiptHeaderSHA256([][2]string{{"Content-Type", "text/plain"}, {"Set-Cookie", "b=2"}, {"Set-Cookie", "a=1"}})
 	if swapped == ordered {
 		t.Fatal("order within a name is committed")
 	}

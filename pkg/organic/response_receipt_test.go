@@ -485,15 +485,12 @@ func buildResponseReceiptVectors(t *testing.T) responseReceiptVectors {
 		{"cf-ray", "8e0f1a2b3c4d5e6f-FRA"}, {"cf-cache-status", "DYNAMIC"}, {"server", "cdn-front"},
 		{"vary", "Accept-Encoding"}, {"nel", "{}"}, {"report-to", "{}"}, {"alt-svc", "h3=\":443\""},
 		{"X-Ms-Reserved-Answer", "x"}, {"cache-control", "private, no-store"}}
-	receiptHeaderDigest, err := ReceiptHeaderSHA256(minerHeaders)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if edgeDigest, _ := ReceiptHeaderSHA256(edgeHeaders); edgeDigest != receiptHeaderDigest {
+	receiptHeaderDigest := ReceiptHeaderSHA256(minerHeaders)
+	if edgeDigest := ReceiptHeaderSHA256(edgeHeaders); edgeDigest != receiptHeaderDigest {
 		t.Fatal("receipt header digest must survive transport normalisation and CDN headers")
 	}
 	changed := append([][2]string{{"Content-Type", "text/plain"}}, minerHeaders[1:]...)
-	changedDigest, _ := ReceiptHeaderSHA256(changed)
+	changedDigest := ReceiptHeaderSHA256(changed)
 	if changedDigest == receiptHeaderDigest {
 		t.Fatal("a committed header change must change the receipt header digest")
 	}

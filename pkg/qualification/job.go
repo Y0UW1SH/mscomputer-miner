@@ -68,7 +68,11 @@ const (
 const fillOverheadMiB = 256
 
 // Runner computes one fill at a time, holds it until its challenge expires
-// or every opening it allows was served, and signs both rounds.
+// or every opening it allows was served, and signs both rounds. A fill whose
+// budget is spent is freed at once (the next challenge is admitted and the
+// memory returns to the OS), but its served openings are kept until the
+// challenge expires, so a re-request within openingsServedSlack (a resend
+// of a call whose answer was lost) is still answered.
 type Runner struct {
 	Key     ed25519.PrivateKey
 	Network string
@@ -96,8 +100,11 @@ type Runner struct {
 	mu   sync.Mutex
 	busy bool
 	held *heldFill
-	seen map[string]int64
-	jobs map[string][]time.Time
+	// spent is the last fill whose budget was spent: its served openings
+	// only, until its challenge expires or the next fill is held.
+	spent *heldFill
+	seen  map[string]int64
+	jobs  map[string][]time.Time
 }
 
 func orDefault[T int | time.Duration](value, fallback T) T {
@@ -133,11 +140,17 @@ type heldFill struct {
 	digest    string
 	root      string
 	filled    *Filled
-	served    map[int]bool
-	opened    int
-	calls     int
-	timer     *time.Timer
-	idle      *time.Timer
+	// filledV4 holds a v4 fill instead of filled.
+	filledV4 *FilledV4
+	served   map[int]bool
+	// answered holds each served index's opening (~65 KB each, *Opening or
+	// *OpeningV4), kept past the fill's release to answer re-requests of
+	// served indices.
+	answered map[int]any
+	opened   int
+	calls    int
+	timer    *time.Timer
+	idle     *time.Timer
 }
 
 func (r *Runner) now() time.Time {
@@ -182,14 +195,25 @@ func (r *Runner) Commit(ctx context.Context, c Challenge, callerHotkey string) (
 	}
 	fillCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	filled, err := ComputeFill(fillCtx, nonce, c.Fill)
+	held := &heldFill{challenge: c, digest: digest, served: map[int]bool{}, answered: map[int]any{}}
+	var root [32]byte
+	if c.Version() == FillVersionV4 {
+		held.filledV4, err = ComputeFillV4(fillCtx, nonce, c.Fill)
+		if err == nil {
+			root = held.filledV4.Root()
+		}
+	} else {
+		held.filled, err = ComputeFill(fillCtx, nonce, c.Fill)
+		if err == nil {
+			root = held.filled.Root()
+		}
+	}
 	if err != nil {
 		// Return the abandoned buffers now, or the next admission could see
 		// a low MemAvailable and refuse.
 		go debug.FreeOSMemory()
 		return Commitment{}, ErrDeadline
 	}
-	root := filled.Root()
 	commitment := Commitment{
 		Schema: CommitmentSchema, ChallengeSHA256: digest, ChallengeID: c.ChallengeID, Network: c.Network, NetUID: c.NetUID,
 		ValidatorHotkey: c.ValidatorHotkey, MinerHotkey: c.MinerHotkey, ServicePublicKey: signerKey(r.Key),
@@ -201,10 +225,11 @@ func (r *Runner) Commit(ctx context.Context, c Challenge, callerHotkey string) (
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	held := &heldFill{challenge: c, digest: digest, root: commitment.Root, filled: filled, served: map[int]bool{}}
+	held.root = commitment.Root
 	held.timer = time.AfterFunc(time.Until(time.Unix(c.ExpiresAtUnix, 0)), func() { r.release(held) })
 	held.idle = time.AfterFunc(orDefault(r.FirstOpenTimeout, DefaultFirstOpenTimeout), func() { r.releaseUnopened(held) })
 	r.held = held
+	r.spent = nil
 	return commitment, nil
 }
 
@@ -237,11 +262,15 @@ func (r *Runner) admit(c Challenge, callerHotkey string) (time.Time, error) {
 	if _, replayed := r.seen[c.ChallengeID]; replayed {
 		return time.Time{}, ErrReplayed
 	}
-	if c.Fill.Blocks() > orDefault(r.MaxFillBlocks, DefaultMaxFillBlocks) ||
+	if c.FillBytes() > int64(orDefault(r.MaxFillBlocks, DefaultMaxFillBlocks))*BlockSize ||
 		time.Duration(c.ExpiresAtUnix-c.IssuedAtUnix)*time.Second > orDefault(r.MaxWindow, DefaultMaxWindow) {
 		return time.Time{}, ErrPolicy
 	}
-	needMiB := (int64(c.Fill.Blocks())*BlockSize+(1<<20)-1)>>20 + fillOverheadMiB
+	needMiB := (c.FillBytes()+(1<<20)-1)>>20 + fillOverheadMiB
+	if c.Version() == FillVersionV4 {
+		// The v4 tree: 32-byte leaves plus the levels above, per 4 KiB.
+		needMiB += (int64(c.Fill.Blocks())*64 + (1 << 20) - 1) >> 20
+	}
 	if available, err := r.memAvailable(); err != nil || needMiB > available {
 		return time.Time{}, ErrMemory
 	}
@@ -257,7 +286,23 @@ func (r *Runner) admit(c Challenge, callerHotkey string) (time.Time, error) {
 func (r *Runner) release(held *heldFill) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.spent == held {
+		r.spent = nil
+	}
 	r.releaseLocked(held)
+}
+
+// spendLocked frees held's fill now that its budget is spent and keeps its
+// served openings, as r.spent, until its expiry timer fires.
+func (r *Runner) spendLocked(held *heldFill) {
+	if r.held != held || held == nil {
+		return
+	}
+	held.idle.Stop()
+	held.filled, held.filledV4 = nil, nil
+	r.held = nil
+	r.spent = held
+	go debug.FreeOSMemory()
 }
 
 // releaseUnopened frees held if no round-two call reached it.
@@ -275,7 +320,7 @@ func (r *Runner) releaseLocked(held *heldFill) {
 	}
 	held.timer.Stop()
 	held.idle.Stop()
-	held.filled = nil
+	held.filled, held.filledV4 = nil, nil
 	r.held = nil
 	go debug.FreeOSMemory()
 }
@@ -290,14 +335,35 @@ func (r *Runner) Held(challengeID string) bool {
 // Open runs round two: the openings of the requested indices of the held
 // fill, for its validator only, until the challenge expires. Indices count
 // against the challenge's openings budget once each; the fill is freed
-// when the budget is spent.
+// when the budget is spent, but the served openings stay until the
+// challenge expires (or the next fill is held), so resends of served
+// indices within openingsServedSlack are still answered.
 func (r *Runner) Open(request OpeningsRequest, callerHotkey string) (Openings, error) {
+	answer, err := r.Answer(request, callerHotkey)
+	if err != nil {
+		return Openings{}, err
+	}
+	openings, ok := answer.(Openings)
+	if !ok {
+		return Openings{}, ErrRequestMismatch
+	}
+	return openings, nil
+}
+
+func (h *heldFill) hasFill() bool { return h.filled != nil || h.filledV4 != nil }
+
+// Answer is Open for either fill version: an Openings for a v2-fill
+// challenge, an OpeningsV2 for a v4 one.
+func (r *Runner) Answer(request OpeningsRequest, callerHotkey string) (any, error) {
 	if err := request.Validate(); err != nil {
 		return Openings{}, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	held := r.held
+	if held == nil || held.challenge.ChallengeID != request.ChallengeID {
+		held = r.spent
+	}
 	if held == nil || held.challenge.ChallengeID != request.ChallengeID {
 		return Openings{}, ErrFillAbsent
 	}
@@ -306,6 +372,10 @@ func (r *Runner) Open(request OpeningsRequest, callerHotkey string) (Openings, e
 	}
 	held.calls++
 	if !r.now().Before(time.Unix(held.challenge.ExpiresAtUnix, 0)) {
+		if r.spent == held {
+			r.spent = nil
+		}
+		// A no-op for a spent fill (no longer r.held); frees a held one.
 		r.releaseLocked(held)
 		return Openings{}, ErrFillAbsent
 	}
@@ -325,6 +395,10 @@ func (r *Runner) Open(request OpeningsRequest, callerHotkey string) (Openings, e
 			fresh++
 		}
 	}
+	if !held.hasFill() && fresh > 0 {
+		// Spent: only served indices can still be answered.
+		return Openings{}, ErrFillAbsent
+	}
 	if len(held.served)+fresh > held.challenge.Openings {
 		return Openings{}, ErrOpeningsExhausted
 	}
@@ -332,21 +406,53 @@ func (r *Runner) Open(request OpeningsRequest, callerHotkey string) (Openings, e
 	if err != nil {
 		return Openings{}, err
 	}
-	answer := Openings{
-		Schema: OpeningsSchema, ChallengeSHA256: held.digest, ChallengeID: held.challenge.ChallengeID,
-		ServicePublicKey: signerKey(r.Key), Root: held.root, RequestSHA256: requestDigest,
-	}
-	for _, index := range request.Indices {
-		answer.Openings = append(answer.Openings, held.filled.Open(index))
-	}
-	if err := SignOpenings(&answer, r.Key); err != nil {
-		return Openings{}, err
+	var answer any
+	if held.challenge.Version() == FillVersionV4 {
+		v4 := OpeningsV2{
+			Schema: OpeningsSchemaV2, ChallengeSHA256: held.digest, ChallengeID: held.challenge.ChallengeID,
+			ServicePublicKey: signerKey(r.Key), Root: held.root, RequestSHA256: requestDigest,
+		}
+		for _, index := range request.Indices {
+			opening, ok := held.answered[index].(*OpeningV4)
+			if !ok {
+				fresh := held.filledV4.Open(index)
+				opening = &fresh
+			}
+			v4.Openings = append(v4.Openings, *opening)
+		}
+		if err := SignOpeningsV2(&v4, r.Key); err != nil {
+			return Openings{}, err
+		}
+		for i, index := range request.Indices {
+			held.answered[index] = &v4.Openings[i]
+		}
+		answer = v4
+	} else {
+		v2 := Openings{
+			Schema: OpeningsSchema, ChallengeSHA256: held.digest, ChallengeID: held.challenge.ChallengeID,
+			ServicePublicKey: signerKey(r.Key), Root: held.root, RequestSHA256: requestDigest,
+		}
+		for _, index := range request.Indices {
+			opening, ok := held.answered[index].(*Opening)
+			if !ok {
+				fresh := held.filled.Open(index)
+				opening = &fresh
+			}
+			v2.Openings = append(v2.Openings, *opening)
+		}
+		if err := SignOpenings(&v2, r.Key); err != nil {
+			return Openings{}, err
+		}
+		for i, index := range request.Indices {
+			held.answered[index] = &v2.Openings[i]
+		}
+		answer = v2
 	}
 	for _, index := range request.Indices {
 		held.served[index] = true
 	}
-	if len(held.served) == held.challenge.Openings {
-		r.releaseLocked(held)
+	if held.hasFill() && len(held.served) == held.challenge.Openings {
+		r.spendLocked(held)
 	}
 	return answer, nil
 }

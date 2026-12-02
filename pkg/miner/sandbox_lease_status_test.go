@@ -6,6 +6,7 @@ package miner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -123,7 +124,7 @@ func TestLeaseStatusNeedsNoInFlightSlot(t *testing.T) {
 	ops := f.lane.ops
 	var held []func()
 	for {
-		release, ok := ops.reserve(1)
+		release, ok := ops.reserve(fmt.Sprint("filler-", len(held)), 1)
 		if !ok {
 			break
 		}

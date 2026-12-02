@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Annotated, Final, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -23,12 +24,26 @@ from pydantic import (
     model_validator,
 )
 
+from .ed25519_trust import Ed25519PublicKeyValidationError, decode_ed25519_public_key_hex
+
 SYNAPSE_VERSION: Final[Literal["subnet-synapse.v2"]] = "subnet-synapse.v2"
 HEALTH_OBSERVATION_VERSION: Final[Literal["subnet-synapse.v3"]] = "subnet-synapse.v3"
 SERVICE_BINDING_VERSION: Final[Literal["service-binding.v2"]] = "service-binding.v2"
 
 Hex64 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 NonEmpty = Annotated[str, StringConstraints(min_length=1, max_length=2048)]
+
+
+def _trusted_service_key(value: str) -> str:
+    try:
+        decode_ed25519_public_key_hex(value)
+    except Ed25519PublicKeyValidationError as exc:
+        raise ValueError(exc.code) from exc
+    return value
+
+
+#: An Ed25519 service public key: lowercase hex, not a small-order point.
+ServicePublicKeyHex = Annotated[Hex64, AfterValidator(_trusted_service_key)]
 #: The most image digests one capability response reports (``cached_images``).
 MAX_CACHED_IMAGES: Final = 64
 ImageDigest = Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
@@ -171,8 +186,8 @@ class SubnetBinding(StrictModel):
     chain_block: int = Field(ge=0)
     epoch: int = Field(ge=0)
     expires_at_block: int = Field(ge=1)
-    validator_service_public_key: Hex64
-    miner_service_public_key: Hex64
+    validator_service_public_key: ServicePublicKeyHex
+    miner_service_public_key: ServicePublicKeyHex
 
     @model_validator(mode="after")
     def valid_block_window(self) -> SubnetBinding:
@@ -240,7 +255,7 @@ class ServiceKeyBinding(StrictModel):
     netuid: int = Field(ge=0, le=65_535)
     hotkey: NonEmpty
     uid: int | None = Field(default=None, ge=0, le=65_535)
-    service_public_key: Hex64
+    service_public_key: ServicePublicKeyHex
     generation: int = Field(ge=1)
     valid_from_block: int = Field(ge=0)
     expires_at_block: int = Field(ge=1)
@@ -377,7 +392,7 @@ class LocalCapabilities(_OptionalCachedImages, StrictModel):
     netuid: int
     miner_hotkey: NonEmpty
     miner_uid: int | None = None
-    service_public_key: Hex64
+    service_public_key: ServicePublicKeyHex
     transport: Literal["https", "http"]
     transport_certificate_sha256: Hex64 | None
     features: list[str]
@@ -396,7 +411,7 @@ class LocalCapabilities(_OptionalCachedImages, StrictModel):
 
 class ControlCapabilities(StrictModel):
     protocol: Literal["subnet-synapse.v2"]
-    service_public_key: Hex64
+    service_public_key: ServicePublicKeyHex
     features: list[str]
     weights_enabled: bool
 
@@ -451,7 +466,7 @@ class BridgeDeactivateRequest(StrictModel):
     miner_hotkey: NonEmpty
     miner_uid: int | None = Field(default=None, ge=0, le=65_535)
     axon_url: NonEmpty
-    miner_service_public_key: Hex64
+    miner_service_public_key: ServicePublicKeyHex
     miner_transport: Literal["https", "http"]
     miner_tls_certificate_sha256: Hex64 | None
 

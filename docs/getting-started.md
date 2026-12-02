@@ -22,7 +22,7 @@ the [miner quickstart](miner-quickstart.md).
 | --- | --- | --- |
 | Linux, x86_64 | any current distribution | Miner workloads run as `linux/amd64` containers; the miner TLS loader uses `memfd_create`, which is Linux-only |
 | Python | **3.12 exactly** (`requires-python = "==3.12.*"`) | Python miner axon |
-| Go | 1.23.x (`go.mod` toolchain `go1.23.12`) | Builds the miner's Go agent |
+| Go | 1.24.x (`go.mod` toolchain `go1.24.11`) | Builds the miner's Go agent |
 | `git`, `openssl`, `curl`, `sha256sum` | any | Install, TLS certificates, health checks, digests |
 | Docker Engine and `iptables` | current | Runs assigned workloads; see the [miner quickstart](miner-quickstart.md) |
 | `btcli` (package `bittensor-cli`) | current | Wallet creation and registration; installed separately from this repository |

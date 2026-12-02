@@ -14,6 +14,10 @@ Registered only with ``--qualification on``:
   nonce-derived payload of a challenge the agent just answered, to that
   challenge's validator only, until a short grace after its expiry.
 * ``GET /api/v1/qualification/ping`` answers an authenticated ping.
+* ``GET /api/v1/qualification/fills`` answers the fill versions this miner
+  serves: ``["v2", "v4"]`` when its Go agent advertises the v4 fill
+  (``qualification-fill-v4``), else ``["v2"]``. A miner without the route
+  (v0.3) serves v2 only.
 
 With ``--qualification-plots on`` as well (default off), the disk plot routes
 forward to the agent, with the same btauth and identity checks and their own
@@ -45,6 +49,7 @@ from fastapi.responses import StreamingResponse
 from . import qualification_wire as contracts
 from .auth import BridgeError, qualification_ping_message
 from .contract_codec import canonical_json, model_document
+from .protocol import LocalCapabilities
 
 if TYPE_CHECKING:
     from .miner import Caller, MinerNeuron
@@ -83,6 +88,7 @@ PLOT_SEALS_PER_WINDOW: Final = (16_384, 86_400.0)
 MAX_PLOT_COMMITMENTS: Final = 16
 _CHALLENGE_ID: Final = re.compile(r"[0-9a-f]{64}")
 _PING_NONCE: Final = re.compile(r"[0-9a-f]{64}")
+FILLS_PATH: Final = "/api/v1/qualification/fills"
 
 
 @dataclass(frozen=True)
@@ -147,6 +153,7 @@ class QualificationIngress:
         app.add_api_route(
             "/api/v1/qualification/ping", self.ping, methods=["GET"], response_model=None
         )
+        app.add_api_route(FILLS_PATH, self.fills, methods=["GET"], response_model=None)
         if not self.plots:
             return
         app.add_api_route(
@@ -196,7 +203,7 @@ class QualificationIngress:
         now = self.clock()
         if now < challenge.issued_at_unix - ISSUE_SKEW_SECONDS or now >= challenge.expires_at_unix:
             raise HTTPException(status_code=410, detail="qualification_challenge_expired")
-        if challenge.fill.blocks > self.max_fill_blocks:
+        if challenge.fill_bytes > self.max_fill_blocks * contracts.BLOCK_SIZE:
             raise HTTPException(status_code=422, detail=POLICY_REFUSED)
 
     def _admit(
@@ -361,6 +368,27 @@ class QualificationIngress:
             _stream(grant),
             media_type="application/octet-stream",
             headers={"Content-Length": str(grant.size), "Cache-Control": "no-store"},
+        )
+
+    async def fills(self, request: Request) -> Response:
+        """The fill versions this miner serves, from its agent's capability
+        features. Counted against the ping limit."""
+
+        caller = await self._identified(request, await self.neuron._body(request))
+        self._admit(self.ping_history, caller.hotkey, PINGS_PER_WINDOW, PING_WINDOW_SECONDS)
+        try:
+            local = await self.neuron.bridge.request(
+                "GET", "/v1/capabilities", response_model=LocalCapabilities
+            )
+        except BridgeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
+        assert isinstance(local, LocalCapabilities)
+        fills = [contracts.FILL_VERSION_V2]
+        if contracts.FILL_VERSIONS_FEATURE in local.features:
+            fills.append(contracts.FILL_VERSION_V4)
+        return Response(
+            content=canonical_json({"fills": fills, "protocol": contracts.SYNAPSE_VERSION}),
+            media_type="application/json",
         )
 
     async def ping(self, request: Request) -> Response:

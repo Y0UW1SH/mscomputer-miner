@@ -129,18 +129,18 @@ All downloads are pinned by version and checked against a SHA-256 digest:
 | gVisor `runsc` | `release-20261005.0`, the same pin as `scripts/sandbox-host/lib.sh` |
 | Dedicated containerd | static `2.3.6` |
 | Dedicated dockerd | static Docker `28.0.4` (`dockerd` digest checked) |
-| Go toolchain for the build | `go1.23.12` |
-| Miner software | the pinned release tag (`PINNED_REF` in `install.sh`). The miner agent is rebuilt from a clean clone (CGO off, `-trimpath`, `-buildvcs=false`, `-ldflags='-s -w -buildid='`) and must hash to the pinned agent digest (`PINNED_AGENT_SHA256`), which equals the signed `miner-agent-linux-amd64` release asset (see [verify-release.md](verify-release.md)). The sandbox-ops helper and host observer are built at the same tag; the Python axon goes in a venv. |
+| Go toolchain for the build | `go1.24.11` |
+| Miner software | the pinned release tag (`PINNED_REF` in `install.sh`). The miner agent is rebuilt from a clean clone (CGO off, `-trimpath`, `-buildvcs=false`, `-ldflags='-s -w -buildid='`) and must hash to the pinned agent digest (`PINNED_AGENT_SHA256`), which equals the signed `miner-agent-linux-amd64` release asset (see [verify-release.md](verify-release.md)). The sandbox-ops helper and host observer are built at the same tag and must hash to `PINNED_OBSERVER_SHA256` / `PINNED_OPS_HELPER_SHA256`; the Python axon is built offline into a wheel (locked `hatchling`, no build isolation, `SOURCE_DATE_EPOCH` = commit time) that must hash to `PINNED_WHEEL_SHA256`, then installed into a venv. Each pin equals the signed release asset of the same name. |
 | Python 3.12 | Ubuntu 24.04's `python3.12` |
-| Python dependencies | `scripts/miner-install/python-requirements.lock`: every transitive dependency of the pinned commit and the `hatchling` build backend, pinned with SHA-256 hashes (`uv pip compile --generate-hashes`), installed with `pip --require-hashes --only-binary :all:`. The project itself is installed with `--no-deps`, and `pip check` must pass. |
+| Python dependencies | `scripts/miner-install/python-requirements.lock`, read from the pinned commit (not from the checkout you run the installer from) and checked against `PINNED_LOCK_SHA256`: every transitive dependency of the pinned commit and the `hatchling` build backend, pinned with SHA-256 hashes (`uv pip compile --generate-hashes`), installed with `pip --require-hashes --only-binary :all:`. The project itself is installed with `--no-deps`, and `pip check` must pass. |
 
 To install or upgrade to another release, set
 `MC_INSTALL_REF=<release tag or commit>` and
-`MC_INSTALL_AGENT_SHA256=<matching agent digest>` when running
+`MC_INSTALL_SHA256SUMS=<that release's verified SHA256SUMS>` (or every digest: `MC_INSTALL_AGENT_SHA256`, `_OBSERVER_`, `_OPS_HELPER_`, `_WHEEL_`, `_LOCK_SHA256`) when running
 `install.sh install`. Take the digest from the release's verified
 `SHA256SUMS` ([verify-release.md](verify-release.md)). The tag or commit must be present in the clone you run from
 (`git fetch --tags` first). The installer
-refuses a build whose digest differs. The Python lock covers the pinned
+refuses a build with a missing or different digest. The Python lock covers the pinned
 commit; if a newer commit changes its dependencies, `pip check` fails and the
 lock must be regenerated in a reviewed change.
 
@@ -271,7 +271,7 @@ Upgrade paths:
   else: `current`, the profile, the ops-helper pin and the units stay as they
   are, so a crash restart never silently picks up the new build. Activate it
   when you choose:
-  `systemctl stop mscomputer-miner-neuron mscomputer-miner-agent && MC_INSTALL_REF=... MC_INSTALL_AGENT_SHA256=... install.sh install && install.sh enable`.
+  `systemctl stop mscomputer-miner-neuron mscomputer-miner-agent && MC_INSTALL_REF=... MC_INSTALL_SHA256SUMS=... install.sh install && install.sh enable`.
   `enable` starts the agent and axon again, refreshes the axon's TLS copy and
   (re)enables the enrollment timers, which matters on hosts set up by an
   older release.

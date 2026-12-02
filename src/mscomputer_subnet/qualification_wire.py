@@ -36,7 +36,14 @@ from typing import Annotated, Final, Literal, Self
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from pydantic import Field, StringConstraints, model_validator
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from pydantic import (
+    Field,
+    SerializerFunctionWrapHandler,
+    StringConstraints,
+    model_serializer,
+    model_validator,
+)
 
 from .contract_codec import StrictFrozenModel, canonical_json, model_document, parse_model
 from .ed25519_trust import Ed25519PublicKeyValidationError, decode_ed25519_public_key_hex
@@ -46,8 +53,11 @@ CHALLENGE_SCHEMA: Final = SCHEMA_PREFIX + "miner-qualification-challenge.v1"
 COMMITMENT_SCHEMA: Final = SCHEMA_PREFIX + "miner-qualification-commitment.v1"
 OPENINGS_REQUEST_SCHEMA: Final = SCHEMA_PREFIX + "miner-qualification-openings-request.v1"
 OPENINGS_SCHEMA: Final = SCHEMA_PREFIX + "miner-qualification-openings.v1"
+#: Round two's answer to a v4-fill challenge: ``refs`` (REFS_V4) per opening.
+OPENINGS_SCHEMA_V2: Final = SCHEMA_PREFIX + "miner-qualification-openings.v2"
 COMMITMENT_SIGNING_DOMAIN: Final = SCHEMA_PREFIX + "miner-qualification-commitment/v1/ed25519"
 OPENINGS_SIGNING_DOMAIN: Final = SCHEMA_PREFIX + "miner-qualification-openings/v1/ed25519"
+OPENINGS_V2_SIGNING_DOMAIN: Final = SCHEMA_PREFIX + "miner-qualification-openings/v2/ed25519"
 SYNAPSE_VERSION: Final = "subnet-qualification-synapse.v1"
 PLOT_CHALLENGE_SCHEMA: Final = SCHEMA_PREFIX + "miner-qualification-plot-challenge.v1"
 PLOT_COMMITMENT_SCHEMA: Final = SCHEMA_PREFIX + "miner-qualification-plot-commitment.v1"
@@ -67,6 +77,19 @@ MAX_WINDOW_SECONDS: Final = 300
 MAX_LANES: Final = 64
 MIN_BLOCKS_PER_SLICE: Final = 2
 MAX_FILL_BLOCKS: Final = 1 << 21
+#: Fill versions. A challenge without ``fill_version`` is the v2 fill
+#: (``mcq-fill-v2``, 16 KiB blocks), exactly as before the member existed;
+#: ``"v4"`` is the v4 fill (``mcq-fill-v4``, 4 KiB blocks, REFS_V4
+#: uniform references, SHA-256 seed + AES-256-CTR). ``"v2"`` is never sent:
+#: its canonical form is the member's absence.
+FILL_VERSION_V2: Final = "v2"
+FILL_VERSION_V4: Final = "v4"
+#: The miner agent capability feature for the v4 fill.
+FILL_VERSIONS_FEATURE: Final = "qualification-fill-v4"
+BLOCK_SIZE_V4: Final = 4 << 10
+REFS_V4: Final = 8
+#: 2^23 blocks of 4 KiB: the same 32 GiB as MAX_FILL_BLOCKS of 16 KiB.
+MAX_FILL_BLOCKS_V4: Final = MAX_FILL_BLOCKS * (BLOCK_SIZE // BLOCK_SIZE_V4)
 MAX_OPENINGS: Final = 256
 MAX_OPENINGS_PER_REQUEST: Final = 8
 # Openings one fill serves beyond its budget, re-requests included.
@@ -124,6 +147,9 @@ _PLOT_DOMAIN: Final = b"mcq-plot-v3\x00"
 _PLOT_LOWER_DOMAIN: Final = b"mcq-plot-v3-lower\x00"
 _ZERO_BLOCK: Final = bytes(BLOCK_SIZE)
 _BLOCK_BASE64_LENGTH: Final = 4 * ((BLOCK_SIZE + 2) // 3)
+_BLOCK_BASE64_LENGTH_V4: Final = 4 * ((BLOCK_SIZE_V4 + 2) // 3)
+_FILL_DOMAIN_V4: Final = b"mcq-fill-v4\x00"
+_ZERO_BLOCK_V4: Final = bytes(BLOCK_SIZE_V4)
 
 QualificationCode = Literal[
     "qualification_challenge_invalid",
@@ -183,14 +209,19 @@ RequestID = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._:-]{1,128}$"
 Block64 = Annotated[
     str, StringConstraints(min_length=_BLOCK_BASE64_LENGTH, max_length=_BLOCK_BASE64_LENGTH)
 ]
+Block64V4 = Annotated[
+    str, StringConstraints(min_length=_BLOCK_BASE64_LENGTH_V4, max_length=_BLOCK_BASE64_LENGTH_V4)
+]
 Uint16 = Annotated[int, Field(ge=0, le=65535)]
 FillIndex = Annotated[int, Field(ge=0, lt=MAX_FILL_BLOCKS)]
+#: Any fill index, either version: requests and commitments are version-free.
+AnyFillIndex = Annotated[int, Field(ge=0, lt=MAX_FILL_BLOCKS_V4)]
 Path = Annotated[list[Hex64], Field(max_length=_MAX_PATH)]
 
 
 class Fill(StrictFrozenModel):
     lanes: int = Field(ge=1, le=MAX_LANES)
-    blocks_per_slice: int = Field(ge=MIN_BLOCKS_PER_SLICE, le=MAX_FILL_BLOCKS)
+    blocks_per_slice: int = Field(ge=MIN_BLOCKS_PER_SLICE, le=MAX_FILL_BLOCKS_V4)
 
     @property
     def blocks(self) -> int:
@@ -198,7 +229,9 @@ class Fill(StrictFrozenModel):
 
     @model_validator(mode="after")
     def _bounded(self) -> Self:
-        if self.blocks > MAX_FILL_BLOCKS:
+        # The version's own bound (MAX_FILL_BLOCKS for v2) is the
+        # challenge's; a fill alone is bounded by the larger v4 one.
+        if self.blocks > MAX_FILL_BLOCKS_V4:
             raise ValueError("fill_too_large")
         return self
 
@@ -217,11 +250,18 @@ class QualificationChallenge(StrictFrozenModel):
     issued_at_unix: int = Field(ge=1, le=_MAX_UNIX)
     expires_at_unix: int = Field(ge=1, le=_MAX_UNIX)
     fill: Fill
+    #: ``None`` (absent on the wire) is the v2 fill; ``"v4"`` the v4 fill,
+    #: whose ``fill.blocks_per_slice`` counts 4 KiB blocks.
+    fill_version: Literal["v4"] | None = None
     openings: int = Field(ge=1, le=MAX_OPENINGS)
     payload_bytes: int = Field(ge=1, le=MAX_PAYLOAD_BYTES)
 
     @model_validator(mode="after")
     def _window(self) -> Self:
+        if "fill_version" in self.model_fields_set and self.fill_version is None:
+            raise ValueError("challenge_fill_version_null")
+        if self.fill.blocks > self.max_fill_blocks:
+            raise ValueError("fill_too_large")
         if not (
             self.issued_at_unix < self.expires_at_unix <= self.issued_at_unix + MAX_WINDOW_SECONDS
         ):
@@ -229,6 +269,29 @@ class QualificationChallenge(StrictFrozenModel):
         if self.openings > self.fill.blocks:
             raise ValueError("challenge_openings_invalid")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_v2(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        document: dict[str, object] = handler(self)
+        if document.get("fill_version") is None:
+            document.pop("fill_version", None)
+        return document
+
+    @property
+    def version(self) -> str:
+        return FILL_VERSION_V2 if self.fill_version is None else self.fill_version
+
+    @property
+    def max_fill_blocks(self) -> int:
+        return MAX_FILL_BLOCKS_V4 if self.fill_version == FILL_VERSION_V4 else MAX_FILL_BLOCKS
+
+    @property
+    def block_size(self) -> int:
+        return BLOCK_SIZE_V4 if self.fill_version == FILL_VERSION_V4 else BLOCK_SIZE
+
+    @property
+    def fill_bytes(self) -> int:
+        return self.fill.blocks * self.block_size
 
 
 class QualificationCommitment(StrictFrozenModel):
@@ -243,7 +306,7 @@ class QualificationCommitment(StrictFrozenModel):
     miner_hotkey: Hotkey
     service_public_key: Hex64
     root: Hex64
-    blocks: int = Field(ge=1, le=MAX_FILL_BLOCKS)
+    blocks: int = Field(ge=1, le=MAX_FILL_BLOCKS_V4)
     fill_elapsed_ms: int = Field(ge=0, le=MAX_ELAPSED_MS)
     signature: Hex128
 
@@ -255,7 +318,7 @@ class OpeningsRequest(StrictFrozenModel):
     challenge_id: Hex64
     challenge_sha256: Hex64
     root: Hex64
-    indices: list[FillIndex] = Field(min_length=1, max_length=MAX_OPENINGS_PER_REQUEST)
+    indices: list[AnyFillIndex] = Field(min_length=1, max_length=MAX_OPENINGS_PER_REQUEST)
 
     @model_validator(mode="after")
     def _ascending(self) -> Self:
@@ -282,6 +345,44 @@ class Opening(StrictFrozenModel):
         if (self.prev is None) != (self.ref is None):
             raise ValueError("opening_prev_ref_unpaired")
         return self
+
+
+class OpenedBlockV4(StrictFrozenModel):
+    index: AnyFillIndex
+    block: Block64V4
+    path: Path
+
+
+class OpeningV4(StrictFrozenModel):
+    """One opened index of a v4 fill: prev and REFS_V4 refs, in order, or
+    both null for a lane's first block."""
+
+    index: AnyFillIndex
+    block: Block64V4
+    path: Path
+    prev: OpenedBlockV4 | None
+    refs: list[OpenedBlockV4] | None = Field(min_length=REFS_V4, max_length=REFS_V4)
+
+    @model_validator(mode="after")
+    def _paired(self) -> Self:
+        if (self.prev is None) != (self.refs is None):
+            raise ValueError("opening_prev_refs_unpaired")
+        return self
+
+
+class QualificationOpeningsV2(StrictFrozenModel):
+    """``miner-qualification-openings.v2``: the answer to a v4-fill challenge."""
+
+    schema_: Literal["ms.computer/mscomputer-subnet/miner-qualification-openings.v2"] = Field(
+        alias="schema"
+    )
+    challenge_sha256: Hex64
+    challenge_id: Hex64
+    service_public_key: Hex64
+    root: Hex64
+    request_sha256: Hex64
+    openings: list[OpeningV4] = Field(min_length=1, max_length=MAX_OPENINGS_PER_REQUEST)
+    signature: Hex128
 
 
 class QualificationOpenings(StrictFrozenModel):
@@ -344,6 +445,14 @@ def parse_openings(raw: bytes) -> QualificationOpenings:
     )
 
 
+def parse_openings_v2(raw: bytes) -> QualificationOpeningsV2:
+    """Strictly parse one v2 openings answer (v4 fill) in its canonical bytes."""
+
+    return _parse(
+        raw, QualificationOpeningsV2, CODE_OPENINGS_INVALID, MAX_RESPONSE_BYTES, canonical=True
+    )
+
+
 def max_openings_served(openings: int) -> int:
     """Openings, repeats included, one fill answers: the budget plus one
     request of slack. Counted per opening, so one index per call is allowed."""
@@ -378,6 +487,7 @@ def _verify_signer(
     domain: str,
     document: QualificationCommitment
     | QualificationOpenings
+    | QualificationOpeningsV2
     | PlotCommitment
     | PlotSeal
     | PlotSpot,
@@ -424,7 +534,7 @@ def verify_commitment(
 
 
 def verify_openings(
-    openings: QualificationOpenings,
+    openings: QualificationOpenings | QualificationOpeningsV2,
     request: OpeningsRequest,
     commitment: QualificationCommitment,
     challenge: QualificationChallenge,
@@ -433,19 +543,23 @@ def verify_openings(
     """Accept ``openings`` only as the bound key's answer to ``request`` under
     the verified ``commitment``, checking every opening: Merkle paths,
     reference derivation and G. Same codes and order as Go
-    ``qualification.VerifyOpenings``.
+    ``qualification.VerifyOpenings`` (v1 answer, v2 fill) and
+    ``VerifyOpeningsV2`` (v2 answer, v4 fill); an answer of the other
+    version than the challenge's fill is a challenge mismatch.
 
     Not a qualification signal by itself; use the validator-side
     driver, which also draws
     uniform indices after the root, enforces the openings budget and times
     the round against D2."""
 
+    v4 = isinstance(openings, QualificationOpeningsV2)
     verify_commitment(commitment, challenge, bound_service_key_hex)
     if (
         openings.challenge_sha256 != commitment.challenge_sha256
         or openings.challenge_id != commitment.challenge_id
         or request.challenge_id != commitment.challenge_id
         or request.challenge_sha256 != commitment.challenge_sha256
+        or challenge.version != (FILL_VERSION_V4 if v4 else FILL_VERSION_V2)
     ):
         raise QualificationError(CODE_CHALLENGE_MISMATCH)
     if openings.root != commitment.root or request.root != commitment.root:
@@ -454,9 +568,14 @@ def verify_openings(
         opening.index for opening in openings.openings
     ] != list(request.indices):
         raise QualificationError(CODE_UNREQUESTED)
-    _verify_signer(OPENINGS_SIGNING_DOMAIN, openings, bound_service_key_hex)
     root = bytes.fromhex(commitment.root)
     nonce = bytes.fromhex(challenge.nonce)
+    if isinstance(openings, QualificationOpeningsV2):
+        _verify_signer(OPENINGS_V2_SIGNING_DOMAIN, openings, bound_service_key_hex)
+        for opening_v4 in openings.openings:
+            verify_opening_v4(opening_v4, challenge.fill, nonce, root)
+        return
+    _verify_signer(OPENINGS_SIGNING_DOMAIN, openings, bound_service_key_hex)
     for opening in openings.openings:
         _verify_opening(opening, challenge.fill, nonce, root)
 
@@ -499,6 +618,109 @@ def _verify_opening(opening: Opening, fill: Fill, nonce: bytes, root: bytes) -> 
         raise QualificationError(CODE_PATH_INVALID)
     if block != g_block(prev, ref, nonce, lane, column):
         raise QualificationError(CODE_BLOCK_INVALID)
+
+
+def _decode_block_v4(value: str) -> bytes:
+    try:
+        block = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise QualificationError(CODE_OPENINGS_INVALID) from exc
+    if len(block) != BLOCK_SIZE_V4 or base64.b64encode(block).decode("ascii") != value:
+        raise QualificationError(CODE_OPENINGS_INVALID)
+    return block
+
+
+def _xor_blocks(blocks: Sequence[bytes], size: int) -> bytes:
+    value = 0
+    for block in blocks:
+        value ^= int.from_bytes(block, "big")
+    return value.to_bytes(size, "big")
+
+
+def verify_opening_v4(opening: OpeningV4, fill: Fill, nonce: bytes, root: bytes) -> None:
+    """One v4 opening under ``root``; the same codes, in the same order, as
+    Go ``qualification.VerifyOpeningV4``."""
+
+    n = fill.blocks
+    if opening.index >= n:
+        raise QualificationError(CODE_UNREQUESTED)
+    lane, column = position(fill, opening.index)
+    block = _decode_block_v4(opening.block)
+    if not verify_path(opening.index, n, leaf_hash(block), opening.path, root):
+        raise QualificationError(CODE_PATH_INVALID)
+    if column == 0:
+        if opening.prev is not None or opening.refs is not None:
+            raise QualificationError(CODE_REF_INVALID)
+        mixed = _ZERO_BLOCK_V4
+    else:
+        if opening.prev is None or opening.refs is None or len(opening.refs) != REFS_V4:
+            raise QualificationError(CODE_REF_INVALID)
+        prev = _decode_block_v4(opening.prev.block)
+        refs = [_decode_block_v4(ref.block) for ref in opening.refs]
+        if opening.prev.index != opening.index - 1:
+            raise QualificationError(CODE_REF_INVALID)
+        for r, ref in enumerate(opening.refs):
+            if ref.index != ref_index_v4(prev, fill, lane, column, r):
+                raise QualificationError(CODE_REF_INVALID)
+        if not verify_path(opening.prev.index, n, leaf_hash(prev), opening.prev.path, root):
+            raise QualificationError(CODE_PATH_INVALID)
+        for ref, ref_block in zip(opening.refs, refs, strict=True):
+            if not verify_path(ref.index, n, leaf_hash(ref_block), ref.path, root):
+                raise QualificationError(CODE_PATH_INVALID)
+        mixed = _xor_blocks([prev, *refs], BLOCK_SIZE_V4)
+    if block != g_block_v4(mixed, nonce, lane, column):
+        raise QualificationError(CODE_BLOCK_INVALID)
+
+
+def g_block_v4(mixed: bytes | None, nonce: bytes, lane: int, column: int) -> bytes:
+    """The v4 block: ``X XOR AES-256-CTR(key=seed, iv=0^16)`` with
+    ``seed = SHA-256("mcq-fill-v4" || 0x00 || nonce || u32be(lane) ||
+    u32be(column) || X)``, X being prev XOR the REFS_V4 references (the zero
+    block for a lane's first)."""
+
+    x = _ZERO_BLOCK_V4 if mixed is None else mixed
+    seed = hashlib.sha256(
+        _FILL_DOMAIN_V4 + nonce + lane.to_bytes(4, "big") + column.to_bytes(4, "big") + x
+    ).digest()
+    encryptor = Cipher(algorithms.AES(seed), modes.CTR(bytes(16))).encryptor()
+    return encryptor.update(x) + encryptor.finalize()
+
+
+def ref_index_v4(prev: bytes, fill: Fill, lane: int, column: int, r: int) -> int:
+    """Global index of reference ``r`` of (lane, column), column >= 1: J1
+    (prev bytes 8r..8r+3, big-endian) picks the position uniformly, J2
+    (8r+4..8r+7) the lane, which in slice 0 is the block's own. The set is
+    v2's: earlier blocks of the same lane, or the completed slices of
+    another lane."""
+
+    j1 = int.from_bytes(prev[8 * r : 8 * r + 4], "big")
+    j2 = int.from_bytes(prev[8 * r + 4 : 8 * r + 8], "big")
+    current_slice = column // fill.blocks_per_slice
+    ref_lane = lane if current_slice == 0 else j2 % fill.lanes
+    size = column if ref_lane == lane else current_slice * fill.blocks_per_slice
+    return fill_index(fill, ref_lane, (size * j1) >> 32)
+
+
+def fill_blocks_v4(nonce_hex: str, fill: Fill) -> list[bytes]:
+    """Reference v4 fill, sequential. Only for small fills (tests and vectors)."""
+
+    nonce = bytes.fromhex(nonce_hex)
+    blocks: list[bytes] = [b""] * fill.blocks
+    width = SLICES * fill.blocks_per_slice
+    for current_slice in range(SLICES):
+        for lane in range(fill.lanes):
+            start = current_slice * fill.blocks_per_slice
+            for column in range(start, start + fill.blocks_per_slice):
+                index = lane * width + column
+                if column == 0:
+                    blocks[index] = g_block_v4(None, nonce, lane, 0)
+                    continue
+                prev = blocks[index - 1]
+                refs = [blocks[ref_index_v4(prev, fill, lane, column, r)] for r in range(REFS_V4)]
+                blocks[index] = g_block_v4(
+                    _xor_blocks([prev, *refs], BLOCK_SIZE_V4), nonce, lane, column
+                )
+    return blocks
 
 
 def position(fill: Fill, index: int) -> tuple[int, int]:
@@ -1138,7 +1360,8 @@ class CommitmentResponseV1(StrictFrozenModel):
 class OpeningsResponseV1(StrictFrozenModel):
     protocol: Literal["subnet-qualification-synapse.v1"]
     request_id: RequestID
-    openings: QualificationOpenings
+    #: v1 openings for a v2-fill challenge, v2 openings for a v4 one.
+    openings: QualificationOpenings | QualificationOpeningsV2
 
 
 def parse_synapse(raw: bytes) -> QualificationSynapseV1:

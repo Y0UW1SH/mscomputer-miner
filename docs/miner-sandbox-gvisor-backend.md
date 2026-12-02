@@ -234,7 +234,11 @@ host profile, besides being valid:
   strictly above one standard sandbox (1 vCPU, 4096 MiB, 10240 MiB), and
 - has `data_fs_mib` >= cap + floor disk + `log_mib` + `engine_overhead_mib` +
   `image_reserve_mib` (`ProfileAggregate.DataFSFloorMiB`; 31760 MiB for the
-  10240 cap with log 16 and 512 + 512 overheads).
+  10240 cap with log 16 and 512 + 512 overheads), and
+- advertises usable egress (`ProfileEgress.CheckEgressUsable`):
+  `bandwidth_mbit` >= 10 and `new_conns_per_second` >= 10 (installer: 50
+  and 50), extra `deny_cidrs` no wider than /8 and covering at most 16 /8s
+  together, none covering a profile resolver.
 
 `scripts/sandbox-host/report.py check-standard PROFILE [IMAGE_CAP_MIB]` runs
 the same check before deployment.

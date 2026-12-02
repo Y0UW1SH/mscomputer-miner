@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os/exec"
 	"sort"
 	"strings"
 )
@@ -22,9 +21,12 @@ import (
 // the sandbox reaches nothing. Every other refusal of the egress chain
 // still applies, so an allowlist never widens what public may reach.
 const (
-	TenantAllowlistPairs    = "allow_dsts"
-	TenantAllowlistMACFirst = "06:6d:73:00:00:00"
-	TenantAllowlistMACLast  = "06:6d:73:ff:ff:ff"
+	TenantAllowlistPairs = "allow_dsts"
+	// TenantAllowlistResolvers pairs an allowlist sandbox with the profile
+	// resolvers it may reach on udp/tcp port 53 only.
+	TenantAllowlistResolvers = "allow_dns"
+	TenantAllowlistMACFirst  = "06:6d:73:00:00:00"
+	TenantAllowlistMACLast   = "06:6d:73:ff:ff:ff"
 )
 
 // TenantAllowlist is one allowlist sandbox: its interface address and the
@@ -44,12 +46,12 @@ func AllowlistMAC(mac string) bool {
 	return err == nil && len(hw) == 6 && hw.String() == mac && strings.HasPrefix(mac, TenantAllowlistMACFirst[:9])
 }
 
-// TenantAllowlistScript is the nft script that replaces the allowlist set
-// in one transaction. Every sandbox may also reach e's resolvers, so
-// hostnames resolve inside it. Prefixes are collapsed per sandbox (an
+// TenantAllowlistScript is the nft script that replaces the allowlist sets
+// in one transaction. Every sandbox may also reach e's resolvers on the DNS
+// port (a separate set), so hostnames resolve inside it. Prefixes are collapsed per sandbox (an
 // interval set refuses overlapping elements); non-IPv4 ones are dropped.
 func (e ProfileEgress) TenantAllowlistScript(lists []TenantAllowlist) (string, error) {
-	var pairs []string
+	var pairs, dns []string
 	seen := map[string]bool{}
 	for _, list := range lists {
 		if !AllowlistMAC(list.MAC) {
@@ -59,21 +61,29 @@ func (e ProfileEgress) TenantAllowlistScript(lists []TenantAllowlist) (string, e
 			return "", fmt.Errorf("allowlist sandbox address %s is listed twice", list.MAC)
 		}
 		seen[list.MAC] = true
-		dests := append([]netip.Prefix(nil), list.Destinations...)
-		for _, server := range e.DNS {
-			if list.NoResolvers {
-				break
-			}
-			dests = append(dests, netip.PrefixFrom(netip.MustParseAddr(server), 32))
-		}
-		for _, prefix := range CollapsePrefixes(dests) {
+		for _, prefix := range CollapsePrefixes(list.Destinations) {
 			pairs = append(pairs, list.MAC+" . "+prefix.String())
+		}
+		if list.NoResolvers {
+			continue
+		}
+		var resolvers []netip.Prefix
+		for _, server := range e.DNS {
+			resolvers = append(resolvers, netip.PrefixFrom(netip.MustParseAddr(server), 32))
+		}
+		for _, prefix := range CollapsePrefixes(resolvers) {
+			dns = append(dns, list.MAC+" . "+prefix.String())
 		}
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "flush set inet %s %s\n", TenantEgressTable, TenantAllowlistPairs)
-	if len(pairs) != 0 {
-		fmt.Fprintf(&b, "add element inet %s %s { %s }\n", TenantEgressTable, TenantAllowlistPairs, strings.Join(pairs, ", "))
+	for _, set := range []struct {
+		name  string
+		elems []string
+	}{{TenantAllowlistPairs, pairs}, {TenantAllowlistResolvers, dns}} {
+		fmt.Fprintf(&b, "flush set inet %s %s\n", TenantEgressTable, set.name)
+		if len(set.elems) != 0 {
+			fmt.Fprintf(&b, "add element inet %s %s { %s }\n", TenantEgressTable, set.name, strings.Join(set.elems, ", "))
+		}
 	}
 	return b.String(), nil
 }
@@ -110,7 +120,7 @@ func ApplyTenantAllowlists(e ProfileEgress, lists []TenantAllowlist) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command("nft", "-f", "-")
+	cmd := toolCommand("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("load sandbox allowlists: %w: %s", err, strings.TrimSpace(string(out)))

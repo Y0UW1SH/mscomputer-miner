@@ -57,21 +57,31 @@ readonly CONTAINERD_ARCHIVE_SHA256=96eece214bedf3b77d2c2fd04245baaa3de36a1be1d10
 readonly DOCKER_VERSION=28.0.4
 readonly DOCKER_ARCHIVE_SHA256=6b130fa5fb13516620d5ece0b63f63a495cede428bb2f9e24449022e9d72e0cb
 readonly DOCKERD_SHA256=91485f066d940af5fbe7299c70eafdc83eb4db7521352c202cba34e0bf64c331
-readonly GO_VERSION=go1.23.12
-readonly GO_ARCHIVE_SHA256=d3847fef834e9db11bf64e3fb34db9c04db14e068eeb064f49af747010454f90
+readonly GO_VERSION=go1.24.11
+readonly GO_ARCHIVE_SHA256=bceca00afaac856bc48b4cc33db7cd9eb383c81811379faed3bdbc80edb0af65
 readonly SELFTEST_IMAGE=docker.io/library/busybox@sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f
 # The pinned miner software: a git ref (a release tag, or a commit) and the
-# digest of its miner agent built by the recipe in build_release (go1.23.12,
+# digest of its miner agent built by the recipe in build_release (go1.24.11,
 # CGO_ENABLED=0, -trimpath, -buildvcs=false, -ldflags='-s -w -buildid=', from
 # a clean clone). The recipe embeds no commit or VCS data, so the digest does
 # not depend on the commit and a tagged release can carry its own digest (it
 # equals the miner-agent-linux-amd64 release asset). The tag only names the
-# source; the digest is what is enforced. Override with MC_INSTALL_REF (or the
-# older MC_INSTALL_COMMIT) for a newer reviewed release; then
-# MC_INSTALL_AGENT_SHA256 must name the reviewed digest, or the build is
-# refused. The public export rewrites these two lines to the release tag.
-readonly PINNED_REF=v0.3.0
-readonly PINNED_AGENT_SHA256=4bdd46ee719e777f917e876d3d09a542874fa931660945eb5fcfb466d2b296d8
+# source; the digests are what is enforced. Every installed artifact has one,
+# each equal to the release asset of the same name in the signed SHA256SUMS:
+# the agent, the host observer, the sandbox-ops helper, the Python axon wheel
+# (built with SOURCE_DATE_EPOCH = commit time and the locked hatchling, no
+# build isolation) and the Python dependency lock read from the pinned source.
+# Override with MC_INSTALL_REF (or the older MC_INSTALL_COMMIT) for a newer
+# reviewed release; then name every digest, either with
+# MC_INSTALL_SHA256SUMS=<verified SHA256SUMS of that release> or one by one
+# (MC_INSTALL_AGENT_SHA256, _OBSERVER_, _OPS_HELPER_, _WHEEL_, _LOCK_SHA256),
+# or the build is refused. The public export rewrites these lines.
+readonly PINNED_REF=v0.4.0
+readonly PINNED_AGENT_SHA256=8156764d859de6366f7ea23e346e7c96fd3adc5b9d650f8c9a5d21e0c3c5ccfd
+readonly PINNED_OBSERVER_SHA256=d93c33891cba91527c6db65d59f2a9af3d1638df1f888de18cb8be255d0bb4d8
+readonly PINNED_OPS_HELPER_SHA256=be1401b12c1c1aefe6f04e663506178eaaec228d7a91620778683635a9c1db1a
+readonly PINNED_WHEEL_SHA256=87dcbd076ad4ae4acfbd0223c2788664b47eda97030ae72b97b73214b7e97fa4
+readonly PINNED_LOCK_SHA256=bf2cf22a2fae2e794661ff1bc5402f468e07fadaa01ecb680d350f3bb45a5724
 # BUILDINFO recipe of builds made by this installer. Builds without it (the
 # earlier recipe with VCS stamping) are checked against the earlier pin when
 # they are of its commit, otherwise against their own BUILDINFO.
@@ -84,6 +94,10 @@ readonly ARTIFACT_PULL_URL=https://api.ms.computer/v1/miner-artifacts
 # short-lived credential the agent obtains with its service key.
 readonly IMAGE_REGISTRY_LOGIN_URL=https://mirror.ms.computer/v1/mirror-login
 readonly AXON_BIND=0.0.0.0 DIRECT_FILES_BIND=0.0.0.0:8094
+# Opt-in source restriction of the axon port (MC_AXON_ALLOW_CIDRS in
+# miner.env); the direct-files port stays open (tenant clients connect to it
+# from anywhere).
+readonly AXON_FIREWALL_TABLE=mscomputer_axon_ingress AXON_FIREWALL_UNIT=mscomputer-miner-axon-firewall.service
 
 # Fixed host layout (the same paths as the operator's miners).
 readonly SBX=/var/lib/mcsbx
@@ -116,6 +130,10 @@ RECONFIGURE=${MC_INSTALL_RECONFIGURE:-0}
 REF=${MC_INSTALL_REF:-${MC_INSTALL_COMMIT:-$PINNED_REF}}
 COMMIT=''  # REF resolved to a commit by resolve_ref
 AGENT_SHA256=${MC_INSTALL_AGENT_SHA256:-}
+OVERRIDE_SHA256=("agent=$AGENT_SHA256" "observer=${MC_INSTALL_OBSERVER_SHA256:-}"
+  "ops_helper=${MC_INSTALL_OPS_HELPER_SHA256:-}" "wheel=${MC_INSTALL_WHEEL_SHA256:-}" "lock=${MC_INSTALL_LOCK_SHA256:-}")
+SHA256SUMS_FILE=${MC_INSTALL_SHA256SUMS:-}
+declare -A WANT=()  # artifact -> reviewed sha256, set by expected_digests
 
 die() { echo "miner-install: FAILED: $*" >&2; exit 1; }
 say() { echo "miner-install: $*"; }
@@ -403,6 +421,20 @@ fix_venv_paths() {  # final release dir, directory to fix
   [[ $dir == "$rel" ]] && say "repaired venv paths in $rel" || true
 }
 
+# The built binaries of a completed release still hash to the values its
+# BUILDINFO recorded at build time (keys absent from older builds are skipped).
+check_release_digests() {  # release dir
+  local rel=$1 key file want
+  for key in agent_sha256:bin/miner-agent observer_sha256:bin/sandbox-host-observe \
+             ops_helper_sha256:ops-helper/sandbox-ops-helper wheel_sha256:lib/axon.whl \
+             lock_sha256:lib/python-requirements.lock; do
+    file=$rel/${key#*:}
+    want=$(sed -n "s/^${key%%:*}=//p" "$rel/BUILDINFO")
+    [[ -n $want ]] || continue
+    [[ -f $file && $(sha_of "$file") == "$want" ]] || { echo "$file does not hash to its recorded ${want:0:12}" >&2; return 1; }
+  done
+}
+
 # Resolve REF (a tag first, then any commit-ish) to a commit in the repository.
 resolve_ref() {
   local c
@@ -412,10 +444,66 @@ resolve_ref() {
   COMMIT=$c
 }
 
+# Release asset names in SHA256SUMS, by artifact (ERE on the file name).
+declare -A SUMS_NAME=([agent]='miner-agent-linux-amd64' [observer]='sandbox-host-observe-linux-amd64'
+  [ops_helper]='sandbox-ops-helper-linux-amd64' [wheel]='[A-Za-z0-9_]+-[0-9][A-Za-z0-9.+]*-py3-none-any\.whl'
+  [lock]='python-requirements\.lock')
+readonly ARTIFACTS='agent observer ops_helper wheel lock'
+
+# The single sha256 a SHA256SUMS file lists for an asset ("" unless exactly one).
+sums_value() {  # file name-regex
+  awk -v re="^\\*?($2)\$" '$1 ~ /^[0-9a-f]{64}$/ && NF == 2 && $2 ~ re { n++; v = $1 } END { if (n == 1) print v }' "$1"
+}
+
+# Fill WANT with the reviewed digest of every artifact: this installer's pins
+# for its own PINNED_REF, otherwise the operator's MC_INSTALL_*_SHA256 values
+# and/or the verified release SHA256SUMS. Any missing digest refuses the build.
+expected_digests() {
+  local a v kv miss="" overridden=0
+  for kv in "${OVERRIDE_SHA256[@]}"; do [[ -z ${kv#*=} ]] || overridden=1; done
+  [[ -z $SHA256SUMS_FILE ]] || overridden=1
+  if [[ $REF == "$PINNED_REF" && $overridden == 0 ]]; then
+    WANT=([agent]=$PINNED_AGENT_SHA256 [observer]=$PINNED_OBSERVER_SHA256 [ops_helper]=$PINNED_OPS_HELPER_SHA256
+          [wheel]=$PINNED_WHEEL_SHA256 [lock]=$PINNED_LOCK_SHA256)
+  else
+    [[ -z $SHA256SUMS_FILE || -f $SHA256SUMS_FILE ]] || die "MC_INSTALL_SHA256SUMS=$SHA256SUMS_FILE is not a file"
+    WANT=()
+    for kv in "${OVERRIDE_SHA256[@]}"; do WANT[${kv%%=*}]=${kv#*=}; done
+    for a in $ARTIFACTS; do
+      if [[ -n $SHA256SUMS_FILE ]]; then
+        v=$(sums_value "$SHA256SUMS_FILE" "${SUMS_NAME[$a]}")
+        [[ -z ${WANT[$a]} || -z $v || ${WANT[$a]} == "$v" ]] ||
+          die "MC_INSTALL_${a^^}_SHA256 disagrees with $SHA256SUMS_FILE"
+        [[ -n ${WANT[$a]} ]] || WANT[$a]=$v
+      fi
+    done
+  fi
+  for a in $ARTIFACTS; do [[ ${WANT[$a]} =~ ^[0-9a-f]{64}$ ]] || miss+=" $a"; done
+  [[ -z $miss ]] || die "no reviewed digest for$miss of $REF (set MC_INSTALL_SHA256SUMS to the release's verified SHA256SUMS, or MC_INSTALL_<ARTIFACT>_SHA256)"
+}
+
+# A completed release's BUILDINFO names the reviewed digests (keys absent from
+# builds of older installers are reported, not compared).
+check_release_pins() {  # release dir
+  local rel=$1 a got old=''
+  for a in $ARTIFACTS; do
+    got=$(sed -n "s/^${a}_sha256=//p" "$rel/BUILDINFO")
+    if [[ -z $got ]]; then old+=" $a"; continue; fi
+    [[ $got == "${WANT[$a]}" ]] || { echo "release $a sha256 $got is not the reviewed ${WANT[$a]}" >&2; return 1; }
+  done
+  [[ -z $old ]] || warn "release $rel was built by an older installer and records no digest for$old; rm -rf it and install again to verify them"
+}
+
 build_release() {
   resolve_ref
   local rel=$OPT/releases/$COMMIT
-  if [[ -f $rel/.complete ]]; then fix_venv_paths "$rel" "$rel"; say "release $COMMIT already built"; return 0; fi
+  [[ $REF == "$PINNED_REF" ]] || warn "MC_INSTALL_REF=$REF overrides this installer's pinned $PINNED_REF"
+  expected_digests
+  if [[ -f $rel/.complete ]]; then
+    check_release_digests "$rel" || die "release $rel no longer matches its BUILDINFO; remove it (rm -rf $rel) and run install again"
+    check_release_pins "$rel" || die "release $rel is not the reviewed build of $REF; remove it (rm -rf $rel) and run install again"
+    fix_venv_paths "$rel" "$rel"; say "release $COMMIT already built"; return 0
+  fi
   local dl=$OPT/downloads
   fetch "https://go.dev/dl/$GO_VERSION.linux-amd64.tar.gz" "$GO_ARCHIVE_SHA256" "$dl/$GO_VERSION.linux-amd64.tar.gz"
   local goroot=$OPT/toolchain/$GO_VERSION
@@ -423,13 +511,6 @@ build_release() {
     install -d -m 0755 "$goroot"
     tar -xzf "$dl/$GO_VERSION.linux-amd64.tar.gz" -C "$goroot" --strip-components=1
   fi
-  local expect
-  if [[ $REF == "$PINNED_REF" && -z $AGENT_SHA256 ]]; then expect=$PINNED_AGENT_SHA256
-  else
-    [[ $AGENT_SHA256 =~ ^[0-9a-f]{64}$ ]] || die 'MC_INSTALL_REF needs MC_INSTALL_AGENT_SHA256 (the reviewed agent digest)'
-    expect=$AGENT_SHA256
-  fi
-  [[ $expect =~ ^[0-9a-f]{64}$ ]] || die "no reviewed agent digest for $REF (set MC_INSTALL_REF and MC_INSTALL_AGENT_SHA256)"
   local work
   work=$(mktemp -d /var/tmp/miner-install.XXXXXX)
   cleanup_paths+=("$work" "$rel.tmp")
@@ -443,13 +524,20 @@ build_release() {
   (cd "$work/src" && "${env[@]}" "${gobuild[@]}" -o "$work/miner-agent" ./cmd/miner-agent)
   (cd "$work/src" && "${env[@]}" "${gobuild[@]}" -o "$work/sandbox-host-observe" ./cmd/sandbox-host-observe)
   (cd "$work/src" && "${env[@]}" sh scripts/sandbox-ops-helper/build.sh "$work/sandbox-ops-helper" >/dev/null)
-  local got
-  got=$(sha_of "$work/miner-agent")
-  [[ $got == "$expect" ]] || die "miner-agent digest $got is not the reviewed $expect (toolchain or source differs)"
-  say "miner-agent sha256 $got (matches the reviewed build)"
+  local a whl got
+  declare -A built=([agent]=$work/miner-agent [observer]=$work/sandbox-host-observe [ops_helper]=$work/sandbox-ops-helper
+                    [lock]=$work/src/scripts/miner-install/python-requirements.lock)
+  # The lock is read from the pinned source, not from this installer's checkout.
+  for a in agent observer ops_helper lock; do
+    got=$(sha_of "${built[$a]}")
+    [[ $got == "${WANT[$a]}" ]] || die "$a digest $got is not the reviewed ${WANT[$a]} (toolchain or source differs)"
+  done
+  say "miner-agent, sandbox-host-observe, sandbox-ops-helper and the Python lock match the reviewed digests"
   # Python axon (Ubuntu 24.04's python3.12). Every dependency, and the
-  # hatchling build backend, comes from the hashed lock (wheels only). The
-  # project itself is installed without dependencies; pip check proves the
+  # hatchling build backend, comes from the hashed lock of the pinned commit
+  # (wheels only). The project is built offline into a wheel (no build
+  # isolation, SOURCE_DATE_EPOCH = commit time) that must hash to the reviewed
+  # release wheel, then installed without dependencies; pip check proves the
   # lock covers it.
   local py
   py=$(command -v python3.12 || true)
@@ -460,9 +548,17 @@ build_release() {
   install -d -m 0755 "$rel.tmp" "$rel.tmp/bin" "$rel.tmp/lib"
   "$py" -m venv "$rel.tmp/venv"
   local pip=("$rel.tmp/venv/bin/pip" --disable-pip-version-check --no-cache-dir --quiet)
-  "${pip[@]}" install --require-hashes --only-binary :all: -r "$here/python-requirements.lock"
-  "${pip[@]}" install --no-deps --no-build-isolation "$work/src"
-  "${pip[@]}" check || die "the Python lock $here/python-requirements.lock does not cover commit $COMMIT"
+  "${pip[@]}" install --require-hashes --only-binary :all: -r "${built[lock]}"
+  SOURCE_DATE_EPOCH=$(git -C "$work/src" log -1 --format=%ct "$COMMIT") \
+    "${pip[@]}" wheel --no-index --no-deps --no-build-isolation -w "$work/wheel" "$work/src" >/dev/null
+  whl=("$work"/wheel/*.whl)
+  (( ${#whl[@]} == 1 )) && [[ -f ${whl[0]} ]] || die "the axon build produced no single wheel"
+  got=$(sha_of "${whl[0]}")
+  [[ $got == "${WANT[wheel]}" ]] || die "axon wheel digest $got is not the reviewed ${WANT[wheel]} (source or build backend differs)"
+  "${pip[@]}" install --no-index --no-deps "${whl[0]}"
+  "${pip[@]}" check || die "the Python lock of commit $COMMIT does not cover it"
+  install -m 0444 "${whl[0]}" "$rel.tmp/lib/axon.whl"
+  install -m 0444 "${built[lock]}" "$rel.tmp/lib/python-requirements.lock"
   install -m 0755 "$work/miner-agent" "$work/sandbox-host-observe" "$rel.tmp/bin/"
   # The profile checker of the same commit: the profile is validated against
   # the schema this agent enforces.
@@ -471,9 +567,9 @@ build_release() {
   install -d -m 0555 "$rel.tmp/ops-helper"
   install -m 0555 "$work/sandbox-ops-helper" "$rel.tmp/ops-helper/sandbox-ops-helper"
   chmod 0555 "$rel.tmp/ops-helper"
-  printf 'commit=%s\nagent_sha256=%s\nops_helper_sha256=%s\nobserver_sha256=%s\ngo=%s\npython=%s\nref=%s\nrecipe=%s\n' "$COMMIT" "$got" \
-    "$(sha_of "$work/sandbox-ops-helper")" "$(sha_of "$work/sandbox-host-observe")" "$GO_VERSION" "$("$rel.tmp/venv/bin/python" -V)" \
-    "$REF" "$BUILD_RECIPE" > "$rel.tmp/BUILDINFO"
+  printf 'commit=%s\nagent_sha256=%s\nops_helper_sha256=%s\nobserver_sha256=%s\nwheel_sha256=%s\nlock_sha256=%s\ngo=%s\npython=%s\nref=%s\nrecipe=%s\n' \
+    "$COMMIT" "${WANT[agent]}" "${WANT[ops_helper]}" "${WANT[observer]}" "${WANT[wheel]}" "${WANT[lock]}" \
+    "$GO_VERSION" "$("$rel.tmp/venv/bin/python" -V)" "$REF" "$BUILD_RECIPE" > "$rel.tmp/BUILDINFO"
   fix_venv_paths "$rel" "$rel.tmp"
   : > "$rel.tmp/.complete"
   rm -rf "$rel"; mv "$rel.tmp" "$rel"
@@ -682,6 +778,20 @@ EOF
 write_units() {
   local rel=$OPT/current dd=$OPT/docker-$DOCKER_VERSION hmount
   hmount=$(cat "$SBX/.ops-helper-mount-unit")
+  put_unit $AXON_FIREWALL_UNIT <<EOF
+# Generated by scripts/miner-install/install.sh: opt-in axon source
+# restriction (MC_AXON_ALLOW_CIDRS in miner.env; enable writes the rules).
+[Unit]
+Description=SN24 miner axon source restriction
+ConditionPathExists=$ETC/axon-ingress.nft
+Before=mscomputer-miner-neuron.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f $ETC/axon-ingress.nft
+[Install]
+WantedBy=multi-user.target
+EOF
   put_unit $ENGINE_SLICE <<EOF
 # Generated by scripts/miner-install/install.sh: sandbox engine overhead (daemons, shims, gofers).
 [Unit]
@@ -975,6 +1085,7 @@ cmd_install() {
   write_app_budget
   prepare_operator_dirs
   systemctl daemon-reload
+  [[ ! -e $ETC/miner.env ]] || check_miner_env_owner || die "refusing to read $ETC/miner.env"
   # A host enabled by an older release has only the renewal timer, which no
   # longer arms by itself after a boot: enable the first-run timer with it.
   if systemctl is-enabled --quiet mscomputer-miner-endpoint-enroll.timer 2>/dev/null &&
@@ -1023,6 +1134,9 @@ cmd_self_test() {
   st 'data filesystem is XFS with project quota' sh -c "findmnt -n -o FSTYPE,OPTIONS $SBX/data | grep -q '^xfs .*prjquota'"
   st 'run root is a size-limited tmpfs' sh -c "findmnt -n -o FSTYPE,OPTIONS $SBX/run | grep -q '^tmpfs .*size='"
   st "engine egress table $ENGINE_EGRESS_TABLE loaded and bound to the slice" sh -c "nft list table inet $ENGINE_EGRESS_TABLE | grep -q '\"$ENGINE_SLICE\"'"
+  if [[ -e $ETC/axon-ingress.nft ]]; then
+    st "axon source restriction $AXON_FIREWALL_TABLE loaded (MC_AXON_ALLOW_CIDRS)" nft list table inet "$AXON_FIREWALL_TABLE"
+  fi
   st "egress bridge $EGRESS_BRIDGE up" sh -c "ip -br addr show $EGRESS_BRIDGE | grep -q '${EGRESS_GATEWAY%/*}'"
   st 'ops helper on a read-only mount' sh -c "findmnt -n -o OPTIONS --target \"\$(python3 -c 'import json;print(json.load(open(\"$SBX/ops-config.json\"))[\"helper_dir\"])')\" | grep -q '^ro'"
   local report rel commit want_agent recipe
@@ -1040,6 +1154,12 @@ cmd_self_test() {
     want_agent=$LEGACY_AGENT_SHA256
   fi
   st "miner-agent binary hashes to the reviewed ${want_agent:0:12}" test "$(sha_of "$rel/bin/miner-agent")" = "$want_agent"
+  st 'release binaries match their BUILDINFO digests' check_release_digests "$rel"
+  if [[ $recipe == "$BUILD_RECIPE" && $(sed -n 's/^ref=//p' "$rel/BUILDINFO") == "$PINNED_REF" ]]; then
+    WANT=([agent]=$PINNED_AGENT_SHA256 [observer]=$PINNED_OBSERVER_SHA256 [ops_helper]=$PINNED_OPS_HELPER_SHA256
+          [wheel]=$PINNED_WHEEL_SHA256 [lock]=$PINNED_LOCK_SHA256)
+    st "release digests are this installer's pins" check_release_pins "$rel"
+  fi
   st "installed settings match the profile (deny list, data fs)" check_settings_match
   st 'sandbox dockerd default runtime is runsc' sh -c "DOCKER_HOST=$sock $docker info --format '{{.DefaultRuntime}}' | grep -qx runsc"
   st 'axon venv imports' "$OPT/current/venv/bin/python" -c 'import mscomputer_subnet.miner'
@@ -1100,8 +1220,25 @@ PY
   (( $(stat -c %s "$SBX/data.xfs") >= fs * 1048576 ))
 }
 
+# miner.env is read by root (this script, and the agent unit's
+# EnvironmentFile): only root may be able to change it. A regular file owned
+# by root, not group/other-writable, in a root-owned directory that is not
+# group/other-writable either.
+check_miner_env_owner() {
+  local f=$ETC/miner.env owner mode p
+  for p in "$ETC" "$f"; do
+    [[ ! -L $p ]] || { echo "$p must not be a symlink" >&2; return 1; }
+    read -r owner mode < <(stat -c '%u %a' -- "$p") || return 1
+    # EUID is 0 for every subcommand that reads it (they refuse to run otherwise).
+    [[ $owner == "$EUID" ]] || { echo "$p must be owned by root (is uid $owner)" >&2; return 1; }
+    (( (8#$mode & 8#022) == 0 )) || { echo "$p must not be group- or other-writable (mode $mode)" >&2; return 1; }
+  done
+  [[ -f $f ]] || { echo "$f is not a regular file" >&2; return 1; }
+}
+
 check_miner_env() {
   local v
+  check_miner_env_owner || return 1
   # shellcheck disable=SC1090,SC1091
   ( set -a; . "$ETC/miner.env"
     for v in MC_NETWORK MC_NETUID MC_HOTKEY_SS58 MC_UID MC_WALLET MC_HOTKEY MC_AXON_PORT MC_TLS_SHA256 MC_OPERATOR_HOTKEY_SS58; do
@@ -1133,6 +1270,7 @@ cmd_enable() {
   install -m 0600 -o mc-miner -g mc-miner "$ETC/tls/current/miner.key" "$ETC/axon-tls/miner.key"
   chown -R mc-miner:mc-miner "$STATE/wallets"
   chmod 0640 "$ETC/miner.env"; chgrp mc-miner "$ETC/miner.env"
+  apply_axon_firewall
   systemctl enable mscomputer-miner-agent.service mscomputer-miner-neuron.service >/dev/null
   systemctl start mscomputer-miner-agent.service mscomputer-miner-neuron.service
   # Enroll the direct address privately (in ~90 s, then every 6 h). Opt out
@@ -1149,7 +1287,65 @@ cmd_enable() {
   say "direct miner enabled; private endpoint enrollment runs within ~2 min (to enroll now: systemctl start mscomputer-miner-endpoint-enroll; log: journalctl -u mscomputer-miner-endpoint-enroll)"
 }
 
+axon_firewall_rules() {  # port cidrs -> nft script replacing the table (fails on a bad list)
+  python3 - "$1" "$2" "$AXON_FIREWALL_TABLE" <<'PY'
+import ipaddress, sys
+port, items, table = sys.argv[1], sys.argv[2].replace(',', ' ').split(), sys.argv[3]
+if not port.isdigit() or not 1 <= int(port) <= 65535:
+    sys.exit(f'axon port {port!r} is not a TCP port')
+try:
+    nets = sorted({ipaddress.ip_network(i, strict=True) for i in items}, key=lambda n: (n.version, n))
+except ValueError as exc:
+    sys.exit(f'MC_AXON_ALLOW_CIDRS: {exc}')
+if not nets:
+    sys.exit('MC_AXON_ALLOW_CIDRS lists no source')
+lines = [f'table inet {table}', f'delete table inet {table}', f'table inet {table} {{']
+for name, family, version in (('allow4', 'ipv4_addr', 4), ('allow6', 'ipv6_addr', 6)):
+    members = ', '.join(str(n) for n in nets if n.version == version)
+    elements = f' elements = {{ {members} }};' if members else ''
+    lines.append(f'  set {name} {{ type {family}; flags interval;{elements} }}')
+lines += [
+    '  chain input {',
+    '    type filter hook input priority filter - 5; policy accept;',
+    f'    tcp dport {port} iifname "lo" accept',
+    f'    tcp dport {port} ip saddr @allow4 accept',
+    f'    tcp dport {port} ip6 saddr @allow6 accept',
+    f'    tcp dport {port} counter drop',
+    '  }',
+    '}',
+]
+print('\n'.join(lines))
+PY
+}
+
+# MC_AXON_ALLOW_CIDRS set: the axon port accepts only those sources (and
+# loopback), persistent through $AXON_FIREWALL_UNIT. Unset or empty (the
+# default): no restriction, and a table left by an earlier opt-in is removed.
+apply_axon_firewall() {
+  local cidrs port rules
+  cidrs=$(miner_env_value MC_AXON_ALLOW_CIDRS) || return 1
+  port=$(miner_env_value MC_AXON_PORT) || return 1
+  if [[ -z ${cidrs//[ ,]/} ]]; then
+    if [[ -e $ETC/axon-ingress.nft ]]; then
+      systemctl disable "$AXON_FIREWALL_UNIT" >/dev/null 2>&1 || true
+      rm -f "$ETC/axon-ingress.nft"
+    fi
+    if nft list table inet "$AXON_FIREWALL_TABLE" >/dev/null 2>&1; then
+      nft delete table inet "$AXON_FIREWALL_TABLE"
+      say "axon source restriction removed (MC_AXON_ALLOW_CIDRS is empty)"
+    fi
+    return 0
+  fi
+  rules=$(axon_firewall_rules "$port" "$cidrs") || die "MC_AXON_ALLOW_CIDRS is not a usable source list"
+  put 0644 "$ETC/axon-ingress.nft" <<<"$rules" || true
+  nft -f "$ETC/axon-ingress.nft" || die "cannot load $ETC/axon-ingress.nft"
+  systemctl enable "$AXON_FIREWALL_UNIT" >/dev/null
+  say "axon port $port accepts only: $cidrs (and loopback); validators or edges outside this list cannot reach the miner"
+}
+
 miner_env_value() {  # name
+  [[ -e $ETC/miner.env ]] || return 0
+  check_miner_env_owner || return 1
   # shellcheck disable=SC1090,SC1091
   (set -a; . "$ETC/miner.env"; printf '%s' "${!1:-}")
 }

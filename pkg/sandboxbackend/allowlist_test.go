@@ -397,3 +397,76 @@ func TestCreateAllowlistVerifyHostnamesAndCancel(t *testing.T) {
 		t.Fatal("unverified allowlist sandbox kept running")
 	}
 }
+
+// A tenant image cannot make its sandbox an allowlist lease: the agent sets
+// the reserved label itself (empty outside allowlist mode), so the image's
+// copy never reaches the set rebuild or a network change; a label the agent
+// did not write on an older sandbox is validated and refused.
+func TestImageLabelCannotSelectAllowlist(t *testing.T) {
+	h, b, _ := netHost(t)
+	h.engine.imageLabels = map[string]string{LabelNetworkAllow: `["pypi.org"]`}
+	h.resolves["1.1.1.1 pypi.org"] = []netip.Addr{netip.MustParseAddr("151.101.0.223")}
+	public := testLease(func(l *protocol.SandboxLeaseV1) {
+		l.SandboxID = fmt.Sprintf("sbx-%032d", 7)
+		publicLease(l)
+	})
+	if err := b.Create(context.Background(), instanceOf(public), public); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.engine.containers[instanceOf(public)].Labels[LabelNetworkAllow]; got != "" {
+		t.Fatalf("public sandbox carries allowlist label %q", got)
+	}
+	err := b.SetNetwork(context.Background(), instanceOf(public), protocol.SandboxLeaseIDV1(public), time.Now(),
+		sandbox.NetworkPolicy{Mode: sandbox.NetworkNone, Allow: []string{}})
+	if !errors.Is(err, miner.ErrNetworkChangeUnsupported) {
+		t.Fatalf("network change on a public sandbox = %v", err)
+	}
+	// An older sandbox whose image label survived: invalid entries are
+	// neither resolved nor loaded.
+	c := h.engine.containers[instanceOf(public)]
+	c.Labels[LabelNetworkAllow] = `["zz.example","aa.example"]`
+	h.resolvers = nil
+	if err := b.syncAllowlists(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.resolvers) != 0 || len(h.loads) != 0 {
+		t.Fatalf("planted label resolved %v, loaded %s", h.resolvers, lastLoad(h))
+	}
+}
+
+// On a docker host (one that also serves docker leases) an allowlist
+// sandbox sits on the egress bridge like a
+// public one, so its port is bound before Create returns; otherwise it
+// passed nothing until the next periodic rebuild.
+func TestDockerAllowlistSandboxBindsItsPortBeforeCreateReturns(t *testing.T) {
+	h := newAllowHost(t)
+	h.config.Docker = dockerProfile()
+	var loads [][]sandboxhost.PortBinding
+	apply, veth, master := applyTenantBindings, hostVethOf, bridgeOfPort
+	t.Cleanup(func() { applyTenantBindings, hostVethOf, bridgeOfPort = apply, veth, master })
+	applyTenantBindings = func(_ sandboxhost.ProfileEgress, bindings []sandboxhost.PortBinding) error {
+		loads = append(loads, bindings)
+		return nil
+	}
+	hostVethOf = func(key string) (string, error) { return "veth" + key[len(key)-4:], nil }
+	bridgeOfPort = func(string) (string, error) { return "mcsbxeg0", nil }
+	started := h.engine.started
+	h.engine.started = func(c *engineContainer) {
+		started(c)
+		c.Network["SandboxKey"] = "/run/netns/" + c.Name[len(c.Name)-4:]
+	}
+	b := h.backend()
+	b.observeInstance = func(int, bool) []sandboxhost.Check { return nil }
+	lease := allowLease(3, "140.82.112.0/20")
+	instance := instanceOf(lease)
+	if err := b.Create(context.Background(), instance, lease); err != nil {
+		t.Fatal(err)
+	}
+	if len(loads) == 0 {
+		t.Fatal("allowlist create loaded no port binding table")
+	}
+	last := loads[len(loads)-1]
+	if len(last) != 1 || last[0].Port != "veth"+instance[len(instance)-4:] || last[0].MAC != allowlistMAC(protocol.SandboxLeaseIDV1(lease)) {
+		t.Fatalf("bound %v", last)
+	}
+}

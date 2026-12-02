@@ -114,14 +114,21 @@ func (b *GVisor) syncAllowlists(ctx context.Context, pending ...pendingAllowlist
 		byMAC[mac] = allow
 	}
 	for _, listed := range containers {
-		raw, ok := listed.Labels[LabelNetworkAllow]
-		if !ok {
+		raw := listed.Labels[LabelNetworkAllow]
+		if raw == "" {
+			// Not an allowlist lease (the agent sets the label empty).
 			continue
 		}
 		var allow []string
 		if err := json.Unmarshal([]byte(raw), &allow); err != nil {
 			// Its pairs stay unloaded: the sandbox reaches nothing.
 			slog.Warn("allowlist sandbox label is unreadable; it reaches nothing", "sandbox", firstName(listed), "error", err)
+			continue
+		}
+		if err := (sandbox.NetworkPolicy{Mode: sandbox.NetworkAllowlist, Allow: allow}).Validate(); err != nil {
+			// A label the agent did not write (an older sandbox whose image
+			// carried it): it is not resolved or loaded.
+			slog.Warn("allowlist sandbox label is not a valid allowlist; it reaches nothing", "sandbox", firstName(listed), "error", err)
 			continue
 		}
 		leaseID := listed.Labels[LabelLeaseID]

@@ -7,19 +7,32 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
-	"os/exec"
 	"strings"
 )
 
-// LoadedTenantAllowlistPairs reads the egress table's allowlist set as the
-// kernel holds it: per interface address, the IPv4 prefixes paired with it,
+// LoadedTenantAllowlistPairs reads the egress table's allowlist sets as the
+// kernel holds them: per interface address, the IPv4 prefixes paired with
+// it in either the destination set or the resolver set (DNS port only),
 // and the addresses with an element it could not read.
 func LoadedTenantAllowlistPairs() (map[string][]netip.Prefix, map[string]bool, error) {
-	out, err := exec.Command("nft", "-j", "list", "set", "inet", TenantEgressTable, TenantAllowlistPairs).Output()
-	if err != nil {
-		return nil, nil, fmt.Errorf("read sandbox allowlists: %w", err)
+	pairs, unreadable := map[string][]netip.Prefix{}, map[string]bool{}
+	for _, set := range []string{TenantAllowlistPairs, TenantAllowlistResolvers} {
+		out, err := toolCommand("nft", "-j", "list", "set", "inet", TenantEgressTable, set).Output()
+		if err != nil {
+			return nil, nil, fmt.Errorf("read sandbox allowlist set %s: %w", set, err)
+		}
+		p, u, err := parseTenantAllowlistSet(out, set)
+		if err != nil {
+			return nil, nil, err
+		}
+		for mac, prefixes := range p {
+			pairs[mac] = append(pairs[mac], prefixes...)
+		}
+		for mac := range u {
+			unreadable[mac] = true
+		}
 	}
-	return ParseTenantAllowlistPairs(out)
+	return pairs, unreadable, nil
 }
 
 // ParseTenantAllowlistPairs parses `nft -j list set` output of the
@@ -29,6 +42,11 @@ func LoadedTenantAllowlistPairs() (map[string][]netip.Prefix, map[string]bool, e
 // an element without a readable MAC, or an unreadable listing, is an
 // error: a set it cannot read proves nothing.
 func ParseTenantAllowlistPairs(data []byte) (pairs map[string][]netip.Prefix, unreadable map[string]bool, err error) {
+	return parseTenantAllowlistSet(data, TenantAllowlistPairs)
+}
+
+// parseTenantAllowlistSet is ParseTenantAllowlistPairs for the set name.
+func parseTenantAllowlistSet(data []byte, name string) (pairs map[string][]netip.Prefix, unreadable map[string]bool, err error) {
 	var doc struct {
 		Nftables []struct {
 			Set *struct {
@@ -43,7 +61,7 @@ func ParseTenantAllowlistPairs(data []byte) (pairs map[string][]netip.Prefix, un
 	pairs, unreadable = map[string][]netip.Prefix{}, map[string]bool{}
 	found := false
 	for _, item := range doc.Nftables {
-		if item.Set == nil || item.Set.Name != TenantAllowlistPairs {
+		if item.Set == nil || item.Set.Name != name {
 			continue
 		}
 		found = true
@@ -80,7 +98,7 @@ func ParseTenantAllowlistPairs(data []byte) (pairs map[string][]netip.Prefix, un
 		}
 	}
 	if !found {
-		return nil, nil, fmt.Errorf("sandbox allowlist set %s is not listed", TenantAllowlistPairs)
+		return nil, nil, fmt.Errorf("sandbox allowlist set %s is not listed", name)
 	}
 	return pairs, unreadable, nil
 }

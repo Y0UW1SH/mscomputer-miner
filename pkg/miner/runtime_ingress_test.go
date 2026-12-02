@@ -113,3 +113,29 @@ func TestDirectRuntimeRequestsWithoutValidEdgeSignatureNeverReachWorkload(t *tes
 		t.Fatalf("workload was contacted %d times, want only the one valid request", hits)
 	}
 }
+
+type countingBody struct{ read int }
+
+func (b *countingBody) Read(p []byte) (int, error) { b.read += len(p); return len(p), nil }
+func (b *countingBody) Close() error               { return nil }
+
+// A header that cannot verify is refused before any body byte is read.
+func TestEdgeRequestRefusesUnverifiableHeaderBeforeBody(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := signEdge(t, private, "endpoint-1", edgeRequest{method: http.MethodPost, path: "/x"}, time.Now().Add(-organic.EdgeRequestFreshness-time.Second))
+	future := signEdge(t, private, "endpoint-1", edgeRequest{method: http.MethodPost, path: "/x"}, time.Now().Add(organic.EdgeRequestFutureSkew+time.Second))
+	for name, header := range map[string]string{"malformed": "v1 ts=1,nonce=00,sig=00", "stale": stale, "future": future} {
+		body := &countingBody{}
+		req := httptest.NewRequest(http.MethodPost, "/x", nil)
+		req.Body = body
+		if err := new(Agent).verifyEdgeRequest(req, "endpoint-1", header, public); err == nil {
+			t.Fatalf("%s header accepted", name)
+		}
+		if body.read != 0 {
+			t.Fatalf("%s header read %d body bytes", name, body.read)
+		}
+	}
+}

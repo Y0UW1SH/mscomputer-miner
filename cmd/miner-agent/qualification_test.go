@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/misscomputer/mscomputer-miner/pkg/miner"
 	"github.com/misscomputer/mscomputer-miner/pkg/qualification"
 )
 
@@ -145,15 +147,30 @@ func TestQualificationRoutes(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("openings = %d %s", response.Code, response.Body)
 	}
-	var round2 openingsResponse
+	var round2 openingsResponseV1
 	if err := json.Unmarshal(response.Body.Bytes(), &round2); err != nil {
 		t.Fatal(err)
 	}
 	if err := qualification.VerifyOpenings(round2.Openings, request, round1.Commitment, challenge, key); err != nil {
 		t.Fatal(err)
 	}
-	if response, code := postQualification(t, a, openingsPath, envelope("request", request)); response.Code != http.StatusNotFound || code != "qualification_fill_absent" {
-		t.Fatalf("after budget = %d %s", response.Code, response.Body)
+	// A resend of the last call (its answer lost) is still answered after
+	// the budget is spent; an index never served is not.
+	response, _ = postQualification(t, a, openingsPath, envelope("request", request))
+	if response.Code != http.StatusOK {
+		t.Fatalf("resend after budget = %d %s", response.Code, response.Body)
+	}
+	var resent openingsResponseV1
+	if err := json.Unmarshal(response.Body.Bytes(), &resent); err != nil {
+		t.Fatal(err)
+	}
+	if err := qualification.VerifyOpenings(resent.Openings, request, round1.Commitment, challenge, key); err != nil {
+		t.Fatal(err)
+	}
+	unserved := request
+	unserved.Indices = []int{0}
+	if response, code := postQualification(t, a, openingsPath, envelope("request", unserved)); response.Code != http.StatusNotFound || code != "qualification_fill_absent" {
+		t.Fatalf("unserved index after budget = %d %s", response.Code, response.Body)
 	}
 	if response, code := postQualification(t, a, jobsPath, envelope("challenge", challenge)); response.Code != http.StatusConflict || code != "qualification_challenge_replayed" {
 		t.Fatalf("replay = %d %s", response.Code, response.Body)
@@ -161,6 +178,59 @@ func TestQualificationRoutes(t *testing.T) {
 	a.qualification.MemAvailableMiB = func() (int64, error) { return 1, nil }
 	if response, code := postQualification(t, a, jobsPath, envelope("challenge", qualificationChallenge("4"))); response.Code != http.StatusServiceUnavailable || code != "qualification_memory_unavailable" {
 		t.Fatalf("memory = %d %s", response.Code, response.Body)
+	}
+}
+
+// openingsResponseV1 is a round-two answer to a v2-fill challenge.
+type openingsResponseV1 struct {
+	Protocol  string                 `json:"protocol"`
+	RequestID string                 `json:"request_id"`
+	Openings  qualification.Openings `json:"openings"`
+}
+
+// The agent answers a v4 challenge with the v4 fill and the v2 openings
+// schema, and advertises the v4 fill whenever qualification is on.
+func TestQualificationRoutesV4(t *testing.T) {
+	a := qualificationAPI(t)
+	a.agent = miner.NewAgent("miner", nil, nil, nil, nil, nil)
+	if !slices.Contains(a.features(), qualification.FillVersionsFeature) {
+		t.Fatalf("features = %v", a.features())
+	}
+	if slices.Contains((&api{agent: a.agent}).features(), qualification.FillVersionsFeature) {
+		t.Fatal("v4 advertised without qualification")
+	}
+	challenge := qualificationChallenge("5")
+	challenge.FillVersion = qualification.FillVersionV4
+	challenge.Fill = qualification.Fill{Lanes: 2, BlocksPerSlice: 16}
+	response, _ := postQualification(t, a, jobsPath, envelope("challenge", challenge))
+	if response.Code != http.StatusOK {
+		t.Fatalf("job = %d %s", response.Code, response.Body)
+	}
+	var round1 commitmentResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &round1); err != nil {
+		t.Fatal(err)
+	}
+	key := round1.Commitment.ServicePublicKey
+	request := qualification.OpeningsRequest{
+		Schema: qualification.OpeningsRequestSchema, ChallengeID: challenge.ChallengeID,
+		ChallengeSHA256: round1.Commitment.ChallengeSHA256, Root: round1.Commitment.Root, Indices: []int{0, 100},
+	}
+	response, _ = postQualification(t, a, openingsPath, envelope("request", request))
+	if response.Code != http.StatusOK {
+		t.Fatalf("openings = %d %s", response.Code, response.Body)
+	}
+	var round2 struct {
+		Openings json.RawMessage `json:"openings"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &round2); err != nil {
+		t.Fatal(err)
+	}
+	openings, err := qualification.DecodeOpeningsV2(round2.Openings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := qualification.VerifyOpeningsV2(openings, request, round1.Commitment, challenge, key); err != nil {
+		t.Fatal(err)
 	}
 }
 

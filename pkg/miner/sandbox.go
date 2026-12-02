@@ -653,7 +653,11 @@ func (l *SandboxLane) Sweep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(l.destroyAll(ctx, records, now), l.destroyOrphans(ctx))
+	var pruneErr error
+	if ops := l.ops; ops != nil {
+		_, pruneErr = ops.store.PruneEndedOps(ctx)
+	}
+	return errors.Join(l.destroyAll(ctx, records, now), l.destroyOrphans(ctx), pruneErr)
 }
 
 // Recover is the restart path: before the lane serves, every sandbox that

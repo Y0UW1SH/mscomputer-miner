@@ -5,6 +5,7 @@ package sandboxhost
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -180,6 +181,51 @@ func TestNormalizeTenantEgressListing(t *testing.T) {
 		}
 		if NormalizeTenantEgressListing(changed) == base {
 			t.Errorf("%s: listing still matches the loaded one", name)
+		}
+	}
+}
+
+// Egress that is valid but undeliverable fails the standard; the installer's
+// values and realistic operator deny lists pass.
+func TestCheckEgressUsable(t *testing.T) {
+	ok := testEgress()
+	ok.DNS = []string{"1.1.1.1", "8.8.8.8"}
+	ok.DenyCIDRs = []string{"203.0.112.0/24", "44.0.0.0/8", "185.0.0.0/16"}
+	if err := ok.CheckEgressUsable(); err != nil {
+		t.Fatalf("installer-like egress refused: %v", err)
+	}
+	floor := ok
+	floor.BandwidthMbit, floor.NewConnsPerSecond = MinEgressBandwidthMbit, MinEgressNewConnsPerSecond
+	if err := floor.CheckEgressUsable(); err != nil {
+		t.Fatalf("egress at the minimums refused: %v", err)
+	}
+	sixteen := ok
+	sixteen.DenyCIDRs = nil
+	for i := 0; i < 16; i++ {
+		sixteen.DenyCIDRs = append(sixteen.DenyCIDRs, fmt.Sprintf("%d.0.0.0/8", 20+i))
+	}
+	if err := sixteen.CheckEgressUsable(); err != nil {
+		t.Fatalf("16 /8 deny prefixes refused: %v", err)
+	}
+	for name, edit := range map[string]func(*ProfileEgress){
+		"bandwidth 9":     func(e *ProfileEgress) { e.BandwidthMbit = 9 },
+		"conns 1":         func(e *ProfileEgress) { e.NewConnsPerSecond = 1 },
+		"deny half":       func(e *ProfileEgress) { e.DenyCIDRs = []string{"0.0.0.0/1", "128.0.0.0/1"} },
+		"deny /7":         func(e *ProfileEgress) { e.DenyCIDRs = []string{"44.0.0.0/7"} },
+		"deny a resolver": func(e *ProfileEgress) { e.DenyCIDRs = []string{"8.8.8.0/24"} },
+		"deny seventeen /8s": func(e *ProfileEgress) {
+			e.DenyCIDRs = append(append([]string(nil), sixteen.DenyCIDRs...), "60.0.0.0/8")
+		},
+		"deny resolver /32": func(e *ProfileEgress) { e.DenyCIDRs = []string{"1.1.1.1/32"} },
+	} {
+		e := ok
+		edit(&e)
+		if err := e.CheckEgressUsable(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		p := Profile{Egress: &e}
+		if err := p.CheckStandard(0); err == nil || !strings.Contains(err.Error(), "usable tenant egress") {
+			t.Errorf("%s: standard check %v", name, err)
 		}
 	}
 }

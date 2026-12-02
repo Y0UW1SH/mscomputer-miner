@@ -268,7 +268,7 @@ func SandboxFileReceiptAnswersV1(r SandboxFileReceiptV1, grant SandboxFileGrantV
 
 func hexEd25519Key(encoded string) (ed25519.PublicKey, error) {
 	decoded, err := hex.DecodeString(encoded)
-	if err != nil || len(decoded) != ed25519.PublicKeySize {
+	if err != nil || !organic.TrustedEd25519PublicKey(decoded) {
 		return nil, errors.New("bound service key is not a 32-byte Ed25519 key")
 	}
 	return ed25519.PublicKey(decoded), nil

@@ -28,6 +28,9 @@ const (
 	maxPullMessageBytes    = 1 << 20
 )
 
+// errEngineAnswerTooLarge is an engine answer over maxEngineResponseBytes.
+var errEngineAnswerTooLarge = errors.New("too large")
+
 // engine is a minimal Docker Engine API client bound to one unix socket. It
 // carries no credentials and never falls back to another daemon.
 type engine struct {
@@ -169,7 +172,7 @@ func (e *engine) call(ctx context.Context, method, path string, query url.Values
 		return err
 	}
 	if len(raw) > maxEngineResponseBytes {
-		return fmt.Errorf("docker engine %s %s answer is too large", method, path)
+		return fmt.Errorf("docker engine %s %s answer is %w", method, path, errEngineAnswerTooLarge)
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return fmt.Errorf("decode docker engine %s %s: %w", method, path, err)

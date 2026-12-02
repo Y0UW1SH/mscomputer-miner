@@ -406,13 +406,17 @@ func (a ProfileAggregate) DataFSFloorMiB(imageCapMiB int) int {
 //   - the aggregate declares at least the capacity floor (CapacityFloor:
 //     2 vCPU, 6144 MiB memory, 20480 MiB disk under the network cap; the
 //     lease-class 1 vCPU, 1024 MiB, 5120 MiB under a testnet cap), one sandbox;
-//   - data_fs_mib holds that disk beside a capped image (DataFSFloorMiB).
+//   - data_fs_mib holds that disk beside a capped image (DataFSFloorMiB);
+//   - the egress it advertises is usable (CheckEgressUsable).
 //
 // There is no miner opt-out; the agent refuses to start its sandbox lane on
 // a profile that fails it.
 func (p Profile) CheckStandard(imageCapMiB int) error {
 	if p.Egress == nil {
 		return errors.New("the sandbox standard requires tenant egress: the host profile has no egress section")
+	}
+	if err := p.Egress.CheckEgressUsable(); err != nil {
+		return fmt.Errorf("the sandbox standard requires usable tenant egress: %w", err)
 	}
 	a := p.Aggregate
 	if a.ImageMaxMiB != imageCapMiB {

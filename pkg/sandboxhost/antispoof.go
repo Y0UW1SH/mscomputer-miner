@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
@@ -111,7 +110,7 @@ func ApplyTenantBindings(e ProfileEgress, bindings []PortBinding) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command("nft", "-f", "-")
+	cmd := toolCommand("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("load sandbox port bindings: %w: %s", err, strings.TrimSpace(string(out)))

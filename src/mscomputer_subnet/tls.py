@@ -12,6 +12,7 @@ import os
 import ssl
 import stat
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -250,6 +251,37 @@ def pinned_client_context(leaf_der: bytes) -> ssl.SSLContext:
     partial_chain = getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
     if partial_chain:
         context.verify_flags |= partial_chain
+    return context
+
+
+#: Pinned client contexts kept per exact leaf (SHA-256 of the DER).
+PINNED_CONTEXT_CACHE_MAX = 2048
+_PINNED_CONTEXTS: OrderedDict[bytes, tuple[ssl.SSLContext, datetime, datetime]] = OrderedDict()
+
+
+def cached_pinned_client_context(leaf_der: bytes) -> ssl.SSLContext:
+    """``pinned_client_context`` for this exact leaf, built once.
+
+    The context trusts only this leaf, so sharing it changes nothing about
+    what a connection accepts. A cached leaf is re-checked against its own
+    validity window on every use; outside it the full validation runs again
+    (and raises, exactly like a fresh build)."""
+
+    key = hashlib.sha256(leaf_der).digest()
+    now = datetime.now(UTC)
+    entry = _PINNED_CONTEXTS.get(key)
+    if entry is not None:
+        context, not_before, not_after = entry
+        if not_before <= now < not_after:
+            _PINNED_CONTEXTS.move_to_end(key)
+            return context
+        del _PINNED_CONTEXTS[key]
+    certificate = validate_leaf_certificate(leaf_der, now=now)
+    context = pinned_client_context(leaf_der)
+    not_before, not_after = _certificate_times(certificate)
+    _PINNED_CONTEXTS[key] = (context, not_before, not_after)
+    while len(_PINNED_CONTEXTS) > PINNED_CONTEXT_CACHE_MAX:
+        _PINNED_CONTEXTS.popitem(last=False)
     return context
 
 

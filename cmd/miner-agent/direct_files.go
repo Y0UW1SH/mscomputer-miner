@@ -96,6 +96,7 @@ func newDirectFilesServer(settings *directFilesSettings, lane *miner.SandboxLane
 		Addr: settings.bind, Handler: handler,
 		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{settings.certificate}},
 		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: directIdleTimeout, MaxHeaderBytes: 32 << 10,
+		ConnState: newPendingConns(maxPendingPerSource).track,
 	}
 }
 

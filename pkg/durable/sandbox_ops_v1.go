@@ -47,10 +47,10 @@ import (
 //
 // What it does not decide: how an in-flight exec_start replay is answered,
 // who writes exec transitions or when, restart recovery, and file_write
-// completion. Nor does it cap non-exec ops (N_ops) or
-// prune records. Both build on the high-water time, but
-// their parameters are not reviewed yet. Records therefore grow until then,
-// which is acceptable only on disposable lab hosts; it blocks activation.
+// completion. Nor does it cap non-exec ops (N_ops). Records of a lease
+// that ended are dropped by PruneEndedOps once both the lease end and the op
+// window lie SandboxOpRetention behind the high-water time; a live lease
+// keeps every record.
 //
 // Rows hold identities, digests, states and times only, never a path,
 // argv, payload or result.
@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS sandbox_execs (
 );
 -- The per-lease caps count every exec row of the lease.
 CREATE INDEX IF NOT EXISTS sandbox_execs_by_lease ON sandbox_execs(lease_id, state);
+-- Pruning reads ops by the end of their request window.
+CREATE INDEX IF NOT EXISTS sandbox_ops_by_expiry ON sandbox_ops(expires_at_ns);
 -- The high-water decision time: one row, never decreasing.
 CREATE TABLE IF NOT EXISTS sandbox_ops_clock (
   singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -624,4 +626,64 @@ func (o *SandboxOps) RecordAdmittedExecEnd(ctx context.Context, execID, state st
 
 func sameCode(left, right *string) bool {
 	return (left == nil) == (right == nil) && (left == nil || *left == *right)
+}
+
+// SandboxOpRetention is how long op and exec records outlive both the end of
+// their lease and their own request window. A replay inside it is answered
+// from the lease state exactly as before; a replay after it is past its own
+// window, which AdmitOp refuses without an effect whether or not the record
+// is kept.
+const SandboxOpRetention = 24 * time.Hour
+
+// sandboxOpPruneBatch bounds the rows one PruneEndedOps call deletes, so a
+// backlog never holds the store's single connection for long.
+const sandboxOpPruneBatch = 1024
+
+// PruneEndedOps deletes at most one batch of op records, with their exec
+// records, whose lease is terminal (failed, released or expired) and whose
+// lease end and request window both lie SandboxOpRetention or more behind the
+// high-water time, and whose exec, if any, is terminal. It never touches a
+// lease, hold or fence row, or any record of a lease that is pending,
+// running or in cleanup. It reports how many op records it deleted.
+func (o *SandboxOps) PruneEndedOps(ctx context.Context) (int, error) {
+	tx, err := o.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	now, err := o.nowTx(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	cutoff := now.Add(-SandboxOpRetention).UnixNano()
+	rows, err := tx.QueryContext(ctx, `SELECT o.op_id FROM sandbox_ops o
+JOIN sandbox_leases l ON l.lease_id=o.lease_id
+LEFT JOIN sandbox_execs e ON e.exec_id=o.op_id
+WHERE o.expires_at_ns<=? AND l.status IN ('failed','released','expired') AND l.updated_at_ns<=?
+AND (e.exec_id IS NULL OR e.state IN ('exited','cancelled','timed_out','failed'))
+LIMIT ?`, cutoff, cutoff, sandboxOpPruneBatch)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sandbox_execs WHERE exec_id=?`, id); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sandbox_ops WHERE op_id=?`, id); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), tx.Commit()
 }

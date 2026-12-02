@@ -268,6 +268,9 @@ func VerifyReceiptV4(r ReceiptV4, key ed25519.PublicKey) error {
 }
 
 func verifyV4Signature[T TicketV4 | ReceiptV4](value T, signature string, key ed25519.PublicKey) error {
+	if !organic.TrustedEd25519PublicKey(key) {
+		return errors.New("invalid verification key")
+	}
 	decoded, err := hex.DecodeString(signature)
 	if err != nil || len(decoded) != ed25519.SignatureSize {
 		return errors.New("signature must contain 64 bytes")

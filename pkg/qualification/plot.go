@@ -24,8 +24,8 @@ import (
 // the stack under it.
 //
 // The seal (once per chunk, after the build) opens random blocks of the top
-// layer and of one lower layer with their inputs, so the validator checks
-// the G relation of every layer it picks. Spot reads (at qualification and
+// layer and one random block of every lower layer, each with its inputs, so
+// the validator checks the G relation of every layer. Spot reads (at qualification and
 // on every recheck) then open stored blocks by Merkle path only, several per
 // call under one latency bound.
 const (
@@ -132,8 +132,8 @@ type PlotSealPoint struct {
 }
 
 // PlotSealRequest asks for the openings of up to MaxSealOpenings blocks of
-// one chunk, chosen after the root: the driver asks for three top-layer
-// blocks and one block of a uniform lower layer.
+// one chunk, chosen after the root: the driver asks for one uniform block of
+// every lower layer and up to MaxSealTopOpenings distinct top-layer blocks.
 type PlotSealRequest struct {
 	Schema              string          `json:"schema"`
 	PlotID              string          `json:"plot_id"`

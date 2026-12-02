@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/misscomputer/mscomputer-miner/pkg/strictjson"
 	"io"
 	"log/slog"
 	"net/http"
@@ -66,6 +67,7 @@ func main() {
 
 func run() error {
 	var (
+		strictDecode          = flag.String("strict-decode", "log", "validator document spelling checks (duplicate/case-variant keys, nulls, timestamp spelling): log, enforce or off")
 		bind                  = flag.String("bind", "127.0.0.1:9101", "authenticated Python-to-Go bridge address")
 		allowNonLoopback      = flag.Bool("allow-non-loopback", false, "allow bridge binding beyond loopback (unsafe unless separately isolated)")
 		network               = flag.String("network", "local", "Bittensor network name or endpoint identity")
@@ -129,6 +131,11 @@ func run() error {
 		appBudgetPrint        = flag.Bool("app-budget-print", false, "print this host's app budget plan and app slice drop-in, then exit")
 	)
 	flag.Parse()
+	strictMode, err := strictjson.ParseMode(*strictDecode)
+	if err != nil {
+		return err
+	}
+	strictjson.SetMode(strictMode)
 	appOptions := appBudgetOptions{
 		Config: miner.AppBudgetConfig{
 			SystemReserveMiB: *systemReserveMiB, SandboxReserveMiB: *sandboxReserveMiB, AppBudgetMiB: *appBudgetMiB, AppCopyMiB: *appCopyMiB,
@@ -157,10 +164,18 @@ func run() error {
 		return errors.New("--sandbox-reservation-replay on requires --sandbox-leases on")
 	}
 	opsSettings, err := loadSandboxOps(*sandboxOpsMode, *sandboxOpsConfig, *sandboxLeases)
+	directBind, directCert, directKey := *directFilesBind, *directFilesCert, *directFilesKey
+	if errors.Is(err, errSandboxOpsSuppressed) {
+		// Logged by loadSandboxOps. Direct files need ops: suppressed with them.
+		if directBind != "" {
+			slog.Error("direct files are not served: sandbox ops are suppressed", "bind", directBind)
+		}
+		err, directBind, directCert, directKey = nil, "", "", ""
+	}
 	if err != nil {
 		return err
 	}
-	directSettings, err := loadDirectFiles(*directFilesBind, *directFilesCert, *directFilesKey, *tlsCertificateSHA256, opsSettings != nil,
+	directSettings, err := loadDirectFiles(directBind, directCert, directKey, *tlsCertificateSHA256, opsSettings != nil,
 		*directFilesPerSandbox, *directFilesGlobal)
 	if err != nil {
 		return err
@@ -565,6 +580,9 @@ func (a *api) features() []string {
 	if a.agent.Receipts != nil {
 		features = append(features, organic.ResponseReceiptsCapability)
 	}
+	if a.qualification != nil {
+		features = append(features, qualification.FillVersionsFeature)
+	}
 	if a.sandbox != nil {
 		features = append(features, sandbox.CapabilityFeature)
 		if a.sandboxReservationReplay {
@@ -796,7 +814,8 @@ func assignmentError(err error) (int, string, bool) {
 }
 
 func decodeJSON(reader io.Reader, output any) error {
-	decoder := json.NewDecoder(reader)
+	var seen bytes.Buffer
+	decoder := json.NewDecoder(io.TeeReader(reader, &seen))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(output); err != nil {
 		return err
@@ -804,7 +823,7 @@ func decodeJSON(reader io.Reader, output any) error {
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return errors.New("request must contain one JSON value")
 	}
-	return nil
+	return strictjson.Check("miner-agent", seen.Bytes(), output)
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

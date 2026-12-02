@@ -513,18 +513,20 @@ func newReceiptTap(w http.ResponseWriter, leaf organic.ResponseReceiptLeaf) *rec
 }
 
 func (t *receiptTap) setHeaderDigest(header http.Header) {
-	digest, err := receiptHeaderDigest(header)
-	if err == nil {
-		t.headerDigest = &digest
-	}
-}
-
-func receiptHeaderDigest(header http.Header) ([32]byte, error) {
-	return organic.ReceiptHTTPHeaderSHA256(header)
+	digest := organic.ReceiptHTTPHeaderSHA256(header)
+	t.headerDigest = &digest
 }
 
 func (t *receiptTap) WriteHeader(status int) {
 	if t.wroteHeader {
+		return
+	}
+	// An informational response (103 Early Hints, 100 Continue) is not the
+	// final one: it is forwarded, but the status, header digest and the
+	// final WriteHeader that follows are left to the final response. 101
+	// ends the HTTP exchange, so it is the final status.
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		t.ResponseWriter.WriteHeader(status)
 		return
 	}
 	t.wroteHeader = true
@@ -567,11 +569,10 @@ func (t *receiptTap) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 // finish seals the leaf. aborted reports a handler abort (the reverse proxy
 // panics with http.ErrAbortHandler when the body copy fails).
 func (t *receiptTap) finish(recorder *ReceiptRecorder, aborted bool, now time.Time) error {
-	if t.headerDigest != nil {
-		t.leaf.ResponseHeaderSHA256 = *t.headerDigest
-	} else if digest, err := receiptHeaderDigest(t.Header()); err == nil {
-		t.leaf.ResponseHeaderSHA256 = digest
+	if t.headerDigest == nil {
+		t.setHeaderDigest(t.Header())
 	}
+	t.leaf.ResponseHeaderSHA256 = *t.headerDigest
 	t.body.Sum(t.leaf.ResponseBodySHA256[:0])
 	switch {
 	case t.writeFailed:

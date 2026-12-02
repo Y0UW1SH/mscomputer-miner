@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"os/exec"
 	"reflect"
 	"strings"
 )
@@ -34,7 +33,7 @@ func (h Host) listEgress(name string, asJSON bool) (string, error) {
 	if asJSON {
 		args = []string{"-j", "list", "table", "inet", name}
 	}
-	out, err := exec.Command("nft", args...).Output()
+	out, err := toolCommand("nft", args...).Output()
 	if err != nil {
 		return "", fmt.Errorf("nft %s: %w", strings.Join(args, " "), err)
 	}

@@ -733,6 +733,13 @@ class MetagraphState:
                 raise RuntimeError("metagraph has not synchronized")
             return self._snapshot
 
+    def age(self) -> float | None:
+        """Seconds since the last admitted snapshot, or None before the first."""
+
+        if self._snapshot is None:
+            return None
+        return time.monotonic() - self._set_at
+
     async def get_fresh(self, max_age: float) -> MetagraphSnapshot:
         """The latest snapshot, only if a sync admitted it within ``max_age`` seconds."""
 

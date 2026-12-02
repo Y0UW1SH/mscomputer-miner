@@ -13,7 +13,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/http/httputil"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -419,9 +421,7 @@ func (f *receiptIngressFixture) edgeLeafHashCompletion(t *testing.T, call edgeCa
 	if leaf.RequestDigest, err = organic.ReceiptRequestDigest(call.request); err != nil {
 		t.Fatal(err)
 	}
-	if leaf.ResponseHeaderSHA256, err = receiptHeaderDigest(call.header); err != nil {
-		t.Fatal(err)
-	}
+	leaf.ResponseHeaderSHA256 = organic.ReceiptHTTPHeaderSHA256(call.header)
 	hash, err := leaf.Hash()
 	if err != nil {
 		t.Fatal(err)
@@ -710,7 +710,7 @@ func TestCheckHeaderResponseIsAnOrdinaryReceiptedResponse(t *testing.T) {
 			pairs = append(pairs, [2]string{name, value})
 		}
 	}
-	received, _ := organic.ReceiptHeaderSHA256(pairs)
+	received := organic.ReceiptHeaderSHA256(pairs)
 	bodySum := sha256.Sum256(response.Body.Bytes())
 	if leaf.ResponseBodySHA256 != bodySum || int(leaf.ResponseStatus) != response.Code ||
 		leaf.ResponseHeaderSHA256 != received || leaf.Completion != organic.ReceiptCompletionComplete {
@@ -752,12 +752,42 @@ func TestReceiptTapStopsContentTypeSniffing(t *testing.T) {
 	}
 	resp.Body.Close()
 	leaf := <-leaves
-	received, err := receiptHeaderDigest(resp.Header)
+	received := organic.ReceiptHTTPHeaderSHA256(resp.Header)
+	if received != leaf.ResponseHeaderSHA256 {
+		t.Fatalf("server added headers after the digest point: %v", resp.Header)
+	}
+}
+
+// TestReceiptTapDigestsNonASCIIHeaders: a committed header with UTF-8 or
+// raw high bytes gets the real byte-level digest, the one the edge computes
+// over what it received, never a zero placeholder.
+func TestReceiptTapDigestsNonASCIIHeaders(t *testing.T) {
+	recorder, _, _ := testRecorder(t, nil)
+	leaves := make(chan organic.ResponseReceiptLeaf, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := recorder.Admit(); err != nil {
+			t.Error(err)
+		}
+		tap := newReceiptTap(w, testLeaf(&fakeClock{now: time.Unix(1_762_000_000, 0)}, 1))
+		tap.Header().Set("Content-Type", "text/plain")
+		tap.Header().Set("Content-Disposition", "attachment; filename=\"r\xc3\xa9sum\xc3\xa9.txt\"")
+		tap.Header().Set("Location", "/caf\xe9")
+		_, _ = io.WriteString(tap, "body")
+		_ = tap.finish(recorder, false, time.Unix(1_762_000_000, 0))
+		leaves <- tap.leaf
+	}))
+	defer server.Close()
+	resp, err := server.Client().Get(server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if received != leaf.ResponseHeaderSHA256 {
-		t.Fatalf("server added headers after the digest point: %v", resp.Header)
+	resp.Body.Close()
+	leaf := <-leaves
+	if leaf.ResponseHeaderSHA256 == ([32]byte{}) {
+		t.Fatal("non-ASCII committed header left a zero digest")
+	}
+	if !organic.ReceiptHeadersNeedByteEncoding(resp.Header) || organic.ReceiptHTTPHeaderSHA256(resp.Header) != leaf.ResponseHeaderSHA256 {
+		t.Fatalf("edge digest over the received headers differs: %q", resp.Header)
 	}
 }
 
@@ -828,5 +858,49 @@ func TestReceiptLeafSurvivesACDNTunnelFront(t *testing.T) {
 		if f.edgeLeafHash(t, call, leaf.FinishedAtUnixMS) == hash {
 			t.Fatalf("front tampering with %s still matched the miner's leaf", tamper)
 		}
+	}
+}
+
+// An informational response before the final one (103 Early Hints, as a
+// proxied app sends it) is forwarded, and the receipt and the wire both
+// carry the final status, headers and body.
+func TestReceiptTapRecordsTheFinalStatusAfterAnInformationalResponse(t *testing.T) {
+	recorder, _, _ := testRecorder(t, nil)
+	leaves := make(chan organic.ResponseReceiptLeaf, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := recorder.Admit(); err != nil {
+			t.Error(err)
+		}
+		tap := newReceiptTap(w, testLeaf(&fakeClock{now: time.Unix(1_762_000_000, 0)}, 1))
+		tap.Header().Set("Link", "</a.css>; rel=preload")
+		tap.WriteHeader(http.StatusEarlyHints)
+		tap.Header().Del("Link")
+		tap.Header().Set("Content-Type", "text/plain")
+		tap.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(tap, "missing")
+		_ = tap.finish(recorder, false, time.Unix(1_762_000_000, 0))
+		leaves <- tap.leaf
+	}))
+	defer server.Close()
+	var informational []int
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		Got1xxResponse: func(code int, _ textproto.MIMEHeader) error { informational = append(informational, code); return nil },
+	})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	leaf := <-leaves
+	if resp.StatusCode != http.StatusNotFound || string(body) != "missing" || len(informational) != 1 || informational[0] != http.StatusEarlyHints {
+		t.Fatalf("wire: status %d body %q 1xx %v", resp.StatusCode, body, informational)
+	}
+	if leaf.ResponseStatus != http.StatusNotFound || leaf.ResponseBodyLen != uint64(len("missing")) {
+		t.Fatalf("receipt status %d len %d; want the final response", leaf.ResponseStatus, leaf.ResponseBodyLen)
+	}
+	if received := organic.ReceiptHTTPHeaderSHA256(resp.Header); received != leaf.ResponseHeaderSHA256 {
+		t.Fatalf("header digest is not the final response's: %v", resp.Header)
 	}
 }

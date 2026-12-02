@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -257,5 +258,38 @@ func TestSandboxOpsRouteAnswersVerifiableReceipts(t *testing.T) {
 	if response := serve(service.routes(), http.MethodPost, "/v1/sandbox/ops", envelope(nil)); response.Code != http.StatusServiceUnavailable ||
 		!strings.Contains(response.Body.String(), `"sandbox_lane_closed"`) {
 		t.Fatalf("op after Close: %d %s", response.Code, response.Body.String())
+	}
+}
+
+// An ops config below the operational minimums suppresses ops (and so the
+// capability) instead of refusing to start; the installer's values and the
+// minimums themselves load.
+func TestSandboxOpsBelowMinimumsSuppressed(t *testing.T) {
+	write := func(body string) string {
+		path := filepath.Join(t.TempDir(), "ops.json")
+		if err := os.WriteFile(path, []byte(`{"helper_dir":"/opt/mc/ops-helper","helper_sha256":"`+strings.Repeat("a", 64)+`",`+body+`}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	installer := `"start_resolution_ms":15000,"state_timeout_ms":20000,"kill_grace_ms":5000,"max_in_flight":16,"max_in_flight_bytes":4194304,"max_outcomes":256`
+	minimums := `"start_resolution_ms":1000,"state_timeout_ms":2000,"kill_grace_ms":100,"max_in_flight":4,"max_in_flight_bytes":1048576,"max_outcomes":16`
+	for name, body := range map[string]string{"installer": installer, "minimums": minimums} {
+		if settings, err := loadSandboxOps("on", write(body), "on"); err != nil || settings == nil {
+			t.Errorf("%s: %v %v", name, settings, err)
+		}
+	}
+	for _, edit := range [][2]string{
+		{`"start_resolution_ms":15000`, `"start_resolution_ms":999`},
+		{`"state_timeout_ms":20000`, `"state_timeout_ms":1999`},
+		{`"kill_grace_ms":5000`, `"kill_grace_ms":99`},
+		{`"max_in_flight":16`, `"max_in_flight":3`},
+		{`"max_in_flight_bytes":4194304`, `"max_in_flight_bytes":1048575`},
+		{`"max_outcomes":256`, `"max_outcomes":15`},
+	} {
+		settings, err := loadSandboxOps("on", write(strings.Replace(installer, edit[0], edit[1], 1)), "on")
+		if settings != nil || !errors.Is(err, errSandboxOpsSuppressed) {
+			t.Errorf("%s: %v %v", edit[1], settings, err)
+		}
 	}
 }

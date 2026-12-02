@@ -1,0 +1,74 @@
+[
+  {
+    "note": "utf-8 content-disposition and content-language",
+    "headers_hex": [
+      [
+        "436f6e74656e742d446973706f736974696f6e",
+        "6174746163686d656e743b2066696c656e616d653d2272c3a973756dc3a92e706466223b2066696c656e616d652a3d5554462d3827277225433325413973756d2543332541392e706466"
+      ],
+      [
+        "436f6e74656e742d54797065",
+        "6170706c69636174696f6e2f706466"
+      ],
+      [
+        "436f6e74656e742d4c616e6775616765",
+        "66722de282ac"
+      ]
+    ],
+    "digest": "8c7a6c0a6d4f256d5590185592329702802b173e9fd179cb412a1e8d7842326e",
+    "needs_byte_encoding": true
+  },
+  {
+    "note": "invalid utf-8 and latin-1 bytes",
+    "headers_hex": [
+      [
+        "4c6f636174696f6e",
+        "2f636166e92ffffe"
+      ],
+      [
+        "5365742d436f6f6b6965",
+        "6e3d80bf"
+      ]
+    ],
+    "digest": "e87da8d51eb79ca066b8372c2796db41a359b806e2425ef04f7d41fe0bccd281",
+    "needs_byte_encoding": true
+  },
+  {
+    "note": "controls, del, quote and backslash",
+    "headers_hex": [
+      [
+        "5365742d436f6f6b6965",
+        "613d22715c22017f080c1f"
+      ],
+      [
+        "5757572d41757468656e746963617465",
+        "4261736963207265616c6d3d22785c7922"
+      ],
+      [
+        "582d49676e6f726564",
+        "ff"
+      ]
+    ],
+    "digest": "87790e2412b591e53953f387a92ff078bee8cf4d000e9c1aa120925a4b24e470",
+    "needs_byte_encoding": false
+  },
+  {
+    "note": "ascii only equals receipts v2 legacy",
+    "headers_hex": [
+      [
+        "436f6e74656e742d54797065",
+        "746578742f68746d6c3b20636861727365743d7574662d38"
+      ],
+      [
+        "5365742d436f6f6b6965",
+        "7369643d313b203c506174683e3d2f26"
+      ],
+      [
+        "5365742d436f6f6b6965",
+        "5f5f63665f626d3d63646e"
+      ]
+    ],
+    "digest": "e371631838aec34f05103c84195f1ebb633e21bad9d09f96541262aa9452d8a9",
+    "needs_byte_encoding": false
+  }
+]

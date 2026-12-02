@@ -35,6 +35,42 @@
    "validator_service_public_key": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
   }
  },
+ "mislabelled_receipt": {
+  "document_digest": "sha256:126d1fc3fdd6a1ca01a096179d37574eccd9ed9347ec5102455e6c5e27591f43",
+  "eof": false,
+  "error_code": "released",
+  "exec": null,
+  "file": null,
+  "generation": 1,
+  "lease_id": "sbx-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f-5Fminer-g1-b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+  "miner_id": "5Fminer",
+  "next_offset": null,
+  "observed_at": "2026-10-13T12:03:00Z",
+  "op": "lease_status",
+  "op_id": "sbx-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f-5Fminer-g1-b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2-op-d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+  "result_bytes": 0,
+  "result_digest": null,
+  "sandbox_id": "sbx-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "schema": "ms.computer/mscomputer-subnet/sandbox-op-receipt",
+  "schema_version": 1,
+  "signature": "c84b7fc196e8cebcb1da4bb524144af5bdc8e77699f2c7ef9f60717856698f2444322b4b234495eb0c36ddeffc44c1ab639783bd6807ed166c49a87e34f6f003",
+  "stage": "failed",
+  "subnet": {
+   "chain_block": 100,
+   "epoch": 10,
+   "expires_at_block": 125,
+   "miner_axon_url": "https://8.8.8.8:8091",
+   "miner_hotkey": "5Fminer",
+   "miner_service_public_key": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+   "miner_tls_certificate_sha256": "3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a",
+   "miner_transport": "https",
+   "miner_uid": 7,
+   "netuid": 24,
+   "network": "test",
+   "validator_hotkey": "5Hvalidator",
+   "validator_service_public_key": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+  }
+ },
  "receipt": {
   "document_digest": "sha256:126d1fc3fdd6a1ca01a096179d37574eccd9ed9347ec5102455e6c5e27591f43",
   "eof": false,

@@ -332,6 +332,9 @@ func (r SandboxReceiptV1) validateUnsigned() error {
 		if _, known := sandbox.ReceiptErrorAttribution[*r.ErrorCode]; !known {
 			return errors.New("receipt error_code is unknown")
 		}
+		if !sandbox.ReceiptErrorCodeAllowed(r.Stage, *r.ErrorCode) {
+			return errors.New("receipt error_code does not answer its stage")
+		}
 	}
 	switch r.DocumentSchema {
 	case SandboxReservationSchema:

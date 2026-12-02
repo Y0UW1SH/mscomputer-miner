@@ -229,11 +229,11 @@ func (b *GVisor) verifyDockerRuntime(info daemonInfo) error {
 	return nil
 }
 
-// bindPorts reloads the port binding table after a public sandbox started
-// on a docker host. A table that cannot be loaded, or this sandbox's port
+// bindPorts reloads the port binding table after a public or allowlist
+// sandbox started on a docker host. A table that cannot be loaded, or this sandbox's port
 // left unbound, fails the create as a miner fault.
 func (b *GVisor) bindPorts(ctx context.Context, instanceID string, lease protocol.SandboxLeaseV1) error {
-	if b.config.Docker == nil || b.config.Egress == nil || lease.Network.Mode != sandbox.NetworkPublic {
+	if b.config.Docker == nil || b.config.Egress == nil || (lease.Network.Mode != sandbox.NetworkPublic && !allowlisted(lease.Network.Mode)) {
 		return nil
 	}
 	unbound, err := b.syncBindings(ctx)

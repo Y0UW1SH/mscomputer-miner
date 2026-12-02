@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from starlette.requests import Request
 from mscomputer_subnet.auth import BRIDGE_MAX_BODY, SQLiteNonceStore
 from mscomputer_subnet.chain import MockChain, MockPeer
 from mscomputer_subnet.ingress import read_request_body
-from mscomputer_subnet.miner import MinerNeuron
+from mscomputer_subnet.miner import BTAUTH_HEADERS, MinerNeuron
 from mscomputer_subnet.protocol import LocalCapabilities
 
 VALIDATOR = bt.sp_core.Keypair.create_from_uri("//IngressValidator")
@@ -201,6 +202,38 @@ async def test_body_reader_preserves_caller_cancellation() -> None:
     assert cancelled.is_set()
 
 
+def plausible_btauth_headers(hotkey: str | None = None) -> dict[str, str]:
+    return {
+        bt.http_auth.HEADER_VERSION: bt.http_auth.VERSION,
+        bt.http_auth.HEADER_HOTKEY: hotkey or VALIDATOR.ss58_address,
+        bt.http_auth.HEADER_RECEIVER: "-",
+        bt.http_auth.HEADER_NONCE: str(time.time_ns()),
+        bt.http_auth.HEADER_SIGNATURE: "00" * 64,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [None, *BTAUTH_HEADERS])
+async def test_btauth_routes_refuse_unverifiable_headers_before_the_body(
+    tmp_path: Path, missing: str | None
+) -> None:
+    neuron, _ = ingress_neuron(tmp_path)
+    stream = CountingStream([b"x" * 16, b"y" * 16])
+    headers = plausible_btauth_headers()
+    if missing is None:
+        headers[bt.http_auth.HEADER_HOTKEY] = MINER.ss58_address  # not an operator
+        want = 403
+    else:
+        del headers[missing]
+        want = 401
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=neuron.app), base_url="http://miner"
+    ) as client:
+        response = await client.post("/api/v1/deploy", content=stream, headers=headers)
+    assert response.status_code == want
+    assert stream.yielded == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path",
@@ -218,10 +251,17 @@ async def test_every_public_body_route_stops_chunked_overflow(
     neuron, _ = ingress_neuron(tmp_path)
     marker = b"private-body-marker-must-not-be-read-or-logged"
     stream = CountingStream([b"x" * BRIDGE_MAX_BODY, b"!", marker])
-    # The runtime route rejects a request with no edge authorization before
-    # reading its body, so present a (syntactically plausible) one to reach
+    # The runtime route rejects a request with no edge authorization, and the
+    # btauth routes one without btauth headers from an operator, before
+    # reading its body, so present (syntactically plausible) ones to reach
     # the shared body bound.
-    headers = {"X-Ms-Edge-Authorization": "v1 ts=1,nonce=0,sig=0"}
+    headers = {
+        "X-Ms-Edge-Authorization": f"v1 ts={time.time_ns()},nonce="
+        + "0" * 32
+        + ",sig="
+        + "0" * 128,
+        **plausible_btauth_headers(),
+    }
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=neuron.app), base_url="http://miner"
     ) as client:

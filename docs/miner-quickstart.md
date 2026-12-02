@@ -602,7 +602,7 @@ assignments, so keep agent restarts rare and planned. The axon can be
 restarted on its own without touching replicas. Keep the service key, both
 state databases, and the TLS directory across upgrades. On an installer
 host, upgrade by running `install.sh install` with `MC_INSTALL_REF=<release
-tag or commit>` and `MC_INSTALL_AGENT_SHA256=<matching agent digest>`, then
+tag or commit>` and `MC_INSTALL_SHA256SUMS=<its verified SHA256SUMS>`, then
 `install.sh enable`; the installer builds that ref from a clean clone, not
 your checkout (see
 [miner-installer.md](miner-installer.md#upgrades-and-restarts)). On a

@@ -209,6 +209,27 @@ func TestPullStoreRejectsForeignRedirectHost(t *testing.T) {
 	}
 }
 
+func TestLocationHostSuffixMatchesWholeLabels(t *testing.T) {
+	for _, c := range []struct {
+		host, suffix string
+		want         bool
+	}{
+		{"objects.example", ".objects.example", true},
+		{"a.objects.example", ".objects.example", true},
+		{"a.objects.example", "objects.example", true},
+		{"A.Objects.Example.", "objects.example", true},
+		{"badobjects.example", "objects.example", false},
+		{"badobjects.example", ".objects.example", false},
+		{"objects.example.evil", ".objects.example", false},
+		{"anything.invalid", "", true},
+		{"anything.invalid", ".", false},
+	} {
+		if got := locationHostAllowed(c.host, c.suffix); got != c.want {
+			t.Errorf("locationHostAllowed(%q, %q) = %v, want %v", c.host, c.suffix, got, c.want)
+		}
+	}
+}
+
 // Cross-language vector: a Python verifier checks the same bytes.
 func TestPullSigningCrossLanguageVector(t *testing.T) {
 	seed := make([]byte, ed25519.SeedSize)

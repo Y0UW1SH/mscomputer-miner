@@ -371,7 +371,8 @@ func TestSandboxExecStartsOnceAndReadsUntilExit(t *testing.T) {
 	}
 	f.verify(receipt, start, nil, sandbox.OpStageRunning, "")
 	var replays sync.WaitGroup
-	for range 20 {
+	// As many concurrent replays as one lease may hold in flight.
+	for range leaseShare(testOpsConfig.MaxInFlight) {
 		replays.Add(1)
 		go func() {
 			defer replays.Done()

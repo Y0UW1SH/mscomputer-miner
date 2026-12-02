@@ -743,6 +743,10 @@ func (b *GVisor) spec(lease protocol.SandboxLeaseV1, leaseDigest, imageID string
 	labels := map[string]string{
 		LabelSandbox: sandboxLabelV1, LabelLeaseID: protocol.SandboxLeaseIDV1(lease), LabelLeaseDigest: leaseDigest,
 		LabelImageDigest: lease.ImageDigest, LabelImageID: imageID,
+		// Always set, empty outside allowlist mode: the engine merges the
+		// image's own labels under these, so an image cannot mark its
+		// sandbox as an allowlist lease.
+		LabelNetworkAllow: "",
 	}
 	mac := ""
 	if allowlisted(lease.Network.Mode) {
@@ -1880,6 +1884,16 @@ func imageCommand(image inspectedImage) []string {
 // count, and with a command to run.
 func (b *GVisor) verifiedImage(ctx context.Context, image string, lease protocol.SandboxLeaseV1) (string, int64, error) {
 	inspected, err := b.inspectVerified(ctx, image, lease)
+	if errors.Is(err, errEngineAnswerTooLarge) {
+		// The image's own configuration (labels, environment, history)
+		// outgrew what the agent reads: the tenant's image, not the
+		// miner's fault. Its reference is removed (never forced, so an
+		// image a sandbox still uses stays), since it cannot be inspected.
+		if rmErr := b.engine.call(ctx, http.MethodDelete, "/images/"+image, nil, nil, nil); rmErr != nil && engineStatus(rmErr) != http.StatusNotFound {
+			slog.Warn("sandbox image with oversized metadata not removed", "image", image, "err", rmErr)
+		}
+		return "", 0, &miner.SandboxRefusal{Code: "image_unavailable"}
+	}
 	if err != nil {
 		return inspected.ID, 0, err
 	}

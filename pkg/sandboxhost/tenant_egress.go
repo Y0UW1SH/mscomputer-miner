@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
@@ -96,6 +95,53 @@ func (e ProfileEgress) Validate() error {
 	return nil
 }
 
+// Operational minimums of advertised tenant egress (sandbox-egress-v1). An
+// honest host is far above them (installer: 50 Mbit/s, 50 new connections
+// per second, no extra deny prefixes); below them public sandboxes cannot do
+// what the capability promises (pull a package, clone a repository).
+const (
+	MinEgressBandwidthMbit     = 10
+	MinEgressNewConnsPerSecond = 10
+	// MinEgressDenyBits is the shortest extra deny prefix (/8), and
+	// MaxEgressDenyAddresses the total address space the extra deny
+	// prefixes may cover (16 /8s, one sixteenth of IPv4).
+	MinEgressDenyBits      = 8
+	MaxEgressDenyAddresses = 16 << 24
+)
+
+// CheckEgressUsable refuses a valid egress section that advertises egress
+// it does not deliver: limits below the minimums, extra deny prefixes wider
+// than /8 or covering more than MaxEgressDenyAddresses together, or a deny
+// prefix covering one of the resolvers (sandboxes could not resolve names).
+func (e ProfileEgress) CheckEgressUsable() error {
+	if e.BandwidthMbit < MinEgressBandwidthMbit {
+		return fmt.Errorf("egress bandwidth_mbit %d is below %d", e.BandwidthMbit, MinEgressBandwidthMbit)
+	}
+	if e.NewConnsPerSecond < MinEgressNewConnsPerSecond {
+		return fmt.Errorf("egress new_conns_per_second %d is below %d", e.NewConnsPerSecond, MinEgressNewConnsPerSecond)
+	}
+	var total uint64
+	for _, entry := range e.DenyCIDRs {
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil {
+			return fmt.Errorf("egress deny_cidrs entry %q: %w", entry, err)
+		}
+		if prefix.Bits() < MinEgressDenyBits {
+			return fmt.Errorf("egress deny_cidrs entry %s is wider than /%d", entry, MinEgressDenyBits)
+		}
+		total += 1 << (32 - prefix.Bits())
+		for _, server := range e.DNS {
+			if addr, err := netip.ParseAddr(server); err == nil && prefix.Contains(addr) {
+				return fmt.Errorf("egress deny_cidrs entry %s covers resolver %s", entry, server)
+			}
+		}
+	}
+	if total > MaxEgressDenyAddresses {
+		return fmt.Errorf("egress deny_cidrs cover %d addresses, more than %d", total, MaxEgressDenyAddresses)
+	}
+	return nil
+}
+
 // Gateway is the bridge's own address, the subnet's first.
 func (e ProfileEgress) Gateway() netip.Prefix {
 	subnet := netip.MustParsePrefix(e.Subnet)
@@ -136,6 +182,7 @@ func (e ProfileEgress) TenantEgressRuleset() string {
 		w("  set %s { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }", set)
 	}
 	w("  set %s { type ether_addr . ipv4_addr; flags interval; }", TenantAllowlistPairs)
+	w("  set %s { type ether_addr . ipv4_addr; flags interval; }", TenantAllowlistResolvers)
 	w("  chain input {")
 	w("    type filter hook input priority filter - 10; policy accept;")
 	w(`    iifname "%s" ct state established,related accept`, e.Bridge)
@@ -151,13 +198,21 @@ func (e ProfileEgress) TenantEgressRuleset() string {
 	w("  chain egress {")
 	w("    meta nfproto ipv6 counter drop")
 	w("    ip saddr != %s counter drop", e.Subnet)
-	w("    ether saddr %s-%s ether saddr . ip daddr != @%s counter reject with icmpx admin-prohibited", TenantAllowlistMACFirst, TenantAllowlistMACLast, TenantAllowlistPairs)
+	w("    ether saddr %s-%s jump allowlist", TenantAllowlistMACFirst, TenantAllowlistMACLast)
 	w("    fib daddr type local counter reject with icmpx admin-prohibited")
 	w("    ip daddr { %s } counter reject with icmpx admin-prohibited", strings.Join(deny, ", "))
 	w("    meta l4proto tcp th dport { %s } counter reject with tcp reset", strings.Join(ports, ", "))
 	w("    ct state new add @new_conns { ip saddr limit rate over %d/second burst %d packets } counter drop", e.NewConnsPerSecond, 2*e.NewConnsPerSecond)
 	w("    update @up_bytes { ip saddr limit rate over %d kbytes/second burst %d kbytes } counter drop", bytesPerSecond, bytesPerSecond)
 	w("    accept")
+	w("  }")
+	// An allowlist source passes on to the rest of the egress chain only to
+	// a destination paired with it, or to a resolver paired with it on the
+	// DNS port (udp or tcp 53): a resolver is not an open destination.
+	w("  chain allowlist {")
+	w("    ether saddr . ip daddr @%s return", TenantAllowlistPairs)
+	w("    meta l4proto { tcp, udp } th dport 53 ether saddr . ip daddr @%s return", TenantAllowlistResolvers)
+	w("    counter reject with icmpx admin-prohibited")
 	w("  }")
 	w("  chain postrouting {")
 	w("    type nat hook postrouting priority srcnat; policy accept;")
@@ -197,21 +252,21 @@ func ApplyTenantEgress(e ProfileEgress) error {
 	if err := checkBridge(e); err != nil {
 		return err
 	}
-	cmd := exec.Command("nft", "-f", "-")
+	cmd := toolCommand("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(e.TenantEgressRuleset())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("load sandbox egress firewall: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	if exec.Command("iptables", "-w", "5", "-S", "DOCKER-USER").Run() != nil {
+	if toolCommand("iptables", "-w", "5", "-S", "DOCKER-USER").Run() != nil {
 		return nil
 	}
 	for _, rule := range e.TenantForwardAccepts() {
 		check := append([]string{"-w", "5", "-C", "DOCKER-USER"}, rule...)
-		if exec.Command("iptables", check...).Run() == nil {
+		if toolCommand("iptables", check...).Run() == nil {
 			continue
 		}
 		insert := append([]string{"-w", "5", "-I", "DOCKER-USER"}, rule...)
-		if out, err := exec.Command("iptables", insert...).CombinedOutput(); err != nil {
+		if out, err := toolCommand("iptables", insert...).CombinedOutput(); err != nil {
 			return fmt.Errorf("add DOCKER-USER accept for %s: %w: %s", e.Bridge, err, strings.TrimSpace(string(out)))
 		}
 	}
@@ -221,7 +276,7 @@ func ApplyTenantEgress(e ProfileEgress) error {
 // TenantEgressLoaded reports whether both firewall tables are present.
 func TenantEgressLoaded() error {
 	for _, table := range [][]string{{"inet", TenantEgressTable}, {"bridge", TenantIsolationTable}} {
-		if out, err := exec.Command("nft", "list", "table", table[0], table[1]).CombinedOutput(); err != nil {
+		if out, err := toolCommand("nft", "list", "table", table[0], table[1]).CombinedOutput(); err != nil {
 			return fmt.Errorf("sandbox egress firewall table %s %s is not loaded: %s", table[0], table[1], strings.TrimSpace(string(out)))
 		}
 	}
@@ -258,17 +313,17 @@ func NormalizeTenantEgressListing(listing string) string {
 func TenantEgressListing(e ProfileEgress) (string, error) {
 	var listing strings.Builder
 	for _, table := range [][]string{{"inet", TenantEgressTable}, {"bridge", TenantIsolationTable}} {
-		out, err := exec.Command("nft", "list", "table", table[0], table[1]).CombinedOutput()
+		out, err := toolCommand("nft", "list", "table", table[0], table[1]).CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("sandbox egress firewall table %s %s is not loaded: %s", table[0], table[1], strings.TrimSpace(string(out)))
 		}
 		listing.Write(out)
 		listing.WriteByte('\n')
 	}
-	if exec.Command("iptables", "-w", "5", "-S", "DOCKER-USER").Run() == nil {
+	if toolCommand("iptables", "-w", "5", "-S", "DOCKER-USER").Run() == nil {
 		for _, rule := range e.TenantForwardAccepts() {
 			check := append([]string{"-w", "5", "-C", "DOCKER-USER"}, rule...)
-			if exec.Command("iptables", check...).Run() != nil {
+			if toolCommand("iptables", check...).Run() != nil {
 				return "", fmt.Errorf("DOCKER-USER lacks the sandbox egress accept %s", strings.Join(rule, " "))
 			}
 		}
@@ -277,7 +332,7 @@ func TenantEgressListing(e ProfileEgress) (string, error) {
 }
 
 func checkBridge(e ProfileEgress) error {
-	out, err := exec.Command("ip", "-o", "-4", "addr", "show", "dev", e.Bridge).Output()
+	out, err := toolCommand("ip", "-o", "-4", "addr", "show", "dev", e.Bridge).Output()
 	if err != nil {
 		return fmt.Errorf("sandbox egress bridge %s is missing", e.Bridge)
 	}

@@ -259,6 +259,9 @@ func signStatic(domain string, document any, key ed25519.PrivateKey) (string, er
 }
 
 func verifyStatic(domain string, document any, signature string, key ed25519.PublicKey) error {
+	if !organic.TrustedEd25519PublicKey(key) {
+		return errors.New("invalid verification key")
+	}
 	decoded, err := hex.DecodeString(signature)
 	if err != nil || len(decoded) != ed25519.SignatureSize {
 		return errors.New("signature must contain 64 bytes")

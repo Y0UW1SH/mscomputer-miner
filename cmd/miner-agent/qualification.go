@@ -72,9 +72,11 @@ type commitmentResponse struct {
 }
 
 type openingsResponse struct {
-	Protocol  string                 `json:"protocol"`
-	RequestID string                 `json:"request_id"`
-	Openings  qualification.Openings `json:"openings"`
+	Protocol  string `json:"protocol"`
+	RequestID string `json:"request_id"`
+	// Openings is a qualification.Openings (v2 fill) or a
+	// qualification.OpeningsV2 (v4 fill).
+	Openings any `json:"openings"`
 }
 
 var qualificationRefusals = []struct {
@@ -167,7 +169,7 @@ func (a *api) qualificationOpenings(w http.ResponseWriter, req *http.Request) {
 		writeQualificationError(w, err)
 		return
 	}
-	openings, err := a.qualification.Open(request, input.CallerHotkey)
+	openings, err := a.qualification.Answer(request, input.CallerHotkey)
 	if err != nil {
 		writeQualificationError(w, err)
 		return

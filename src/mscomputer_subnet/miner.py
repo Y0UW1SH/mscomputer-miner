@@ -37,9 +37,11 @@ from .auth import (
     SQLiteNonceStore,
     bridge_headers,
     load_secret,
+    service_binding_expiry,
     sign_service_binding,
     verify_service_binding,
 )
+from .axon_protocol import BoundedH11Protocol
 from .chain import (
     BittensorChain,
     ChainQuery,
@@ -93,6 +95,11 @@ from .static_contracts import (
 from .tls import MinerTLSConfig, transport_possession_message, validate_miner_tls_files
 
 LOGGER = logging.getLogger("mscomputer_subnet.miner")
+# A metagraph sync is abandoned after max(this, 2 x --sync-interval) seconds,
+# and the miner reports not ready once no sync has succeeded for
+# max(SNAPSHOT_MAX_AGE_FLOOR, 5 x --sync-interval) seconds.
+SYNC_TIMEOUT_FLOOR = 30.0
+SNAPSHOT_MAX_AGE_FLOOR = 120.0
 # Miner-hop response bound: at least the public edge's 16 MiB limit (§8).
 RUNTIME_MAX_RESPONSE = 16 << 20
 RUNTIME_READ_CHUNK = 64 << 10
@@ -104,6 +111,28 @@ EDGE_AUTHORIZATION_HEADER = organic_contracts.EDGE_AUTHORIZATION_HEADER.lower()
 RECEIPT_PULL_AUTHORIZATION_HEADER = organic_contracts.RECEIPT_PULL_AUTHORIZATION_HEADER.lower()
 AGENT_ENDPOINT_UNAVAILABLE_HEADER = organic_contracts.AGENT_ENDPOINT_UNAVAILABLE_HEADER.lower()
 RUNTIME_ENDPOINT_ID = re.compile(r"[A-Za-z0-9-]{1,256}")
+# The edge-runtime-request v1 header shape and its signed-timestamp window
+# (organic.EdgeRequestFreshness / EdgeRequestFutureSkew), checked before a
+# body is read; the Go agent still verifies the signature and nonce.
+EDGE_AUTHORIZATION_SHAPE = re.compile(
+    r"v1 ts=([1-9][0-9]{0,18}),nonce=[0-9a-f]{32},sig=[0-9a-f]{128}"
+)
+EDGE_REQUEST_FRESHNESS_NS = 10_000_000_000
+EDGE_REQUEST_FUTURE_SKEW_NS = 2_000_000_000
+# Every btauth refusal answers the same body; the reason is logged only.
+UNAUTHORIZED_DETAIL = "unauthorized"
+
+
+def edge_authorization_admissible(value: str, now_ns: int) -> bool:
+    """Whether an edge header could verify: canonical shape and fresh."""
+
+    match = EDGE_AUTHORIZATION_SHAPE.fullmatch(value)
+    if match is None:
+        return False
+    age = now_ns - int(match.group(1))
+    return -EDGE_REQUEST_FUTURE_SKEW_NS <= age <= EDGE_REQUEST_FRESHNESS_NS
+
+
 # Request and response headers that never cross a proxy hop. Content-Length
 # is recomputed from the exact buffered body.
 HOP_BY_HOP_HEADERS = frozenset(
@@ -131,6 +160,15 @@ RUNTIME_FORWARDED_MS_HEADERS = frozenset(
 MINER_INGRESS_CONCURRENCY = 64
 MINER_KEEP_ALIVE_SECONDS = 5
 MINER_H11_MAX_INCOMPLETE_EVENT = 64 << 10
+# Headers bittensor http_auth.verify requires of every receiver-bound request
+# (the crypto header is optional).
+BTAUTH_HEADERS = (
+    bt.http_auth.HEADER_VERSION,
+    bt.http_auth.HEADER_HOTKEY,
+    bt.http_auth.HEADER_RECEIVER,
+    bt.http_auth.HEADER_NONCE,
+    bt.http_auth.HEADER_SIGNATURE,
+)
 
 # Sandbox-ops admission at this hop. Tenant
 # ops reach the miner from the same validator hotkey as lease renewals and
@@ -463,6 +501,8 @@ class MinerNeuron:
         )
         self.gate = PriorityGate(max_concurrency)
         self.sync_interval = sync_interval
+        self.sync_timeout = max(SYNC_TIMEOUT_FLOOR, 2 * sync_interval)
+        self.snapshot_max_age = max(SNAPSHOT_MAX_AGE_FLOOR, 5 * sync_interval)
         self.mock_http = mock_http
         self.tls_config = tls_config
         self.body_idle_timeout = body_idle_timeout
@@ -537,10 +577,19 @@ class MinerNeuron:
                 await task
             await self.chain.close()
 
+    def is_ready(self) -> bool:
+        """Synchronized, and the admitted snapshot is not older than the bound."""
+
+        if not self.ready.is_set():
+            return False
+        age = self.state.age()
+        return age is not None and age <= self.snapshot_max_age
+
     async def _sync_loop(self) -> None:
         while not self.stop.is_set():
             try:
-                snapshot = await self.chain.sync()
+                # A hung RPC must not keep serving an ever older snapshot.
+                snapshot = await asyncio.wait_for(self.chain.sync(), timeout=self.sync_timeout)
                 # Weight-update inactivity must not take a registered miner offline.
                 own_matches = tuple(
                     neuron for neuron in snapshot.neurons if neuron.hotkey == self.hotkey
@@ -576,7 +625,9 @@ class MinerNeuron:
             except TimeoutError:
                 pass
 
-    async def _body(self, request: Request) -> bytes:
+    async def _body(self, request: Request, *, btauth: bool = True) -> bytes:
+        if btauth:
+            self._btauth_precheck(request)
         return await read_request_body(
             request,
             max_bytes=BRIDGE_MAX_BODY,
@@ -584,19 +635,41 @@ class MinerNeuron:
             total_timeout=self.body_total_timeout,
         )
 
+    def _btauth_precheck(self, request: Request) -> None:
+        """Refuse a btauth request before its body is read when its headers
+        cannot verify: a required header missing, or a claimed sender that is
+        not a configured operator (the same answers verification gives)."""
+
+        for name in BTAUTH_HEADERS:
+            if name not in request.headers:
+                LOGGER.info("btauth refused before the body: header %s missing", name)
+                raise HTTPException(status_code=401, detail=UNAUTHORIZED_DETAIL)
+        if request.headers[bt.http_auth.HEADER_HOTKEY] not in self.authorization.operator_hotkeys:
+            raise HTTPException(status_code=403, detail="caller is not a configured operator")
+
     async def _authenticated(self, request: Request, body: bytes) -> Caller:
         return await self.authorization.authorize(await self._verified_hotkey(request, body))
 
     async def _verified_hotkey(self, request: Request, body: bytes) -> str:
         """The btauth-verified caller of ``body``; nothing counted yet."""
 
-        if not self.ready.is_set():
+        if not self.is_ready():
             raise HTTPException(status_code=503, detail="metagraph is not ready")
         target = request.scope["raw_path"].decode()
         if request.scope["query_string"]:
             target += "?" + request.scope["query_string"].decode()
+        # Only a configured operator is ever admitted (identify), so any other
+        # claimed sender is refused, with identify's answer, before its
+        # signature is checked or its nonce written; an operator's signature
+        # is always verified.
+        claimed = request.headers.get(bt.http_auth.HEADER_HOTKEY)
+        if claimed is not None and claimed not in self.authorization.operator_hotkeys:
+            raise HTTPException(status_code=403, detail="caller is not a configured operator")
         try:
-            verified = bt.http_auth.verify(
+            # Signature check and the blocking SQLite nonce write run off the
+            # event loop.
+            verified = await asyncio.to_thread(
+                bt.http_auth.verify,
                 request.headers,
                 body,
                 method=request.method,
@@ -605,7 +678,8 @@ class MinerNeuron:
                 nonce_store=self.nonce_store,
             )
         except bt.http_auth.AuthError as exc:
-            raise HTTPException(status_code=401, detail=str(exc)) from exc
+            LOGGER.info("btauth refused: %s", exc)
+            raise HTTPException(status_code=401, detail=UNAUTHORIZED_DETAIL) from exc
         return str(verified.hotkey_ss58)
 
     async def _snapshot_for(self, current_block: int) -> MetagraphSnapshot:
@@ -912,7 +986,7 @@ class MinerNeuron:
 
         @self.app.get("/healthz")
         async def health() -> Response:
-            return Response(status_code=204 if self.ready.is_set() else 503)
+            return Response(status_code=204 if self.is_ready() else 503)
 
         # response_model=None: the tunnel variant carries one more member,
         # which a declared base response model would silently drop.
@@ -979,7 +1053,7 @@ class MinerNeuron:
                     # this is not an assertion of historical metagraph membership.
                     # Keep generation and expiry miner-derived across fresh challenges.
                     valid_from_block=min(snapshot.block, synapse.chain_block),
-                    expires_at_block=snapshot.block + max(snapshot.tempo * 2, 12),
+                    expires_at_block=service_binding_expiry(snapshot.block, snapshot.tempo),
                     challenge=synapse.challenge,
                 ),
                 self.hotkey_signer,
@@ -1169,7 +1243,10 @@ class MinerNeuron:
                 raise HTTPException(status_code=404, detail="runtime endpoint not found")
             # Fail closed before reading a body or contacting the agent when
             # the edge-runtime-request signature cannot possibly be valid.
-            if len(request.headers.getlist(EDGE_AUTHORIZATION_HEADER)) != 1:
+            edge_headers = request.headers.getlist(EDGE_AUTHORIZATION_HEADER)
+            if len(edge_headers) != 1 or not edge_authorization_admissible(
+                edge_headers[0], time.time_ns()
+            ):
                 raise HTTPException(
                     status_code=401, detail="edge runtime authorization is required"
                 )
@@ -1184,7 +1261,7 @@ class MinerNeuron:
                     target += "?" + query.decode("ascii")
             except UnicodeDecodeError as exc:
                 raise HTTPException(status_code=400, detail="runtime target is not ASCII") from exc
-            body = await self._body(request)
+            body = await self._body(request, btauth=False)
             header_items = runtime_request_headers(list(request.headers.raw))
             header_items.extend(
                 (name.encode("ascii"), value.encode("ascii"))
@@ -1418,11 +1495,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def mock_network(network: str) -> bool:
+    """The networks the miner agent also accepts for mock transport."""
+
+    normalized = network.strip().lower()
+    return normalized in {"local", "mock"} or normalized.startswith("mock-")
+
+
 def make_chain(args: argparse.Namespace) -> tuple[ChainQuery, HotkeySigningFacade]:
     mock_tempo = getattr(args, "mock_tempo", None)
     if mock_tempo is not None and (not args.mock_uri or mock_tempo < 1):
         raise ValueError("--mock-tempo requires --mock-uri and a positive tempo")
     if args.mock_uri:
+        if not mock_network(args.subtensor_network):
+            raise ValueError("--mock-uri requires --subtensor-network local, mock or mock-*")
         if not args.mock_peers:
             raise ValueError("--mock-peers is required with --mock-uri")
         chain = MockChain(
@@ -1512,6 +1598,7 @@ def main() -> None:
             host=args.axon_host,
             port=args.axon_port,
             log_config=None,
+            http=BoundedH11Protocol,
             limit_concurrency=MINER_INGRESS_CONCURRENCY,
             timeout_keep_alive=MINER_KEEP_ALIVE_SECONDS,
             h11_max_incomplete_event_size=MINER_H11_MAX_INCOMPLETE_EVENT,
@@ -1530,6 +1617,7 @@ def main() -> None:
         log_config=None,
         ssl_certfile=tls_config.cert_file,
         ssl_keyfile=tls_config.key_file,
+        http=BoundedH11Protocol,
         limit_concurrency=MINER_INGRESS_CONCURRENCY,
         timeout_keep_alive=MINER_KEEP_ALIVE_SECONDS,
         h11_max_incomplete_event_size=MINER_H11_MAX_INCOMPLETE_EVENT,

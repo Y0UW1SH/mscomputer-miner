@@ -18,6 +18,7 @@ import (
 
 	"github.com/misscomputer/mscomputer-miner/pkg/miner"
 	"github.com/misscomputer/mscomputer-miner/pkg/sandbox"
+	"github.com/misscomputer/mscomputer-miner/pkg/sandboxhost"
 )
 
 // networkChanges holds the runtime policies (network_set) of allowlist
@@ -149,7 +150,7 @@ func (b *GVisor) SetNetwork(ctx context.Context, instanceID, leaseID string, iss
 	if c.Config.Labels[LabelLeaseID] != leaseID {
 		return fmt.Errorf("sandbox %s does not hold lease %s", instanceID, leaseID)
 	}
-	if _, ok := c.Config.Labels[LabelNetworkAllow]; !ok {
+	if c.Config.Labels[LabelNetworkAllow] == "" {
 		// Only an allowlist sandbox carries the confined interface address
 		// a rule change can retarget.
 		return miner.ErrNetworkChangeUnsupported
@@ -200,6 +201,9 @@ func (b *GVisor) verifyNetworkChange(ctx context.Context, leaseID string, policy
 			}
 		}
 	}
+	// The set holds collapsed IPv4 prefixes only (as at create): an IPv6
+	// or overlapping entry is not something the kernel can be asked for.
+	want = sandboxhost.CollapsePrefixes(want)
 	deadline := time.Now().Add(allowlistVerifyWait)
 	err := b.syncAllowlists(ctx)
 	for {

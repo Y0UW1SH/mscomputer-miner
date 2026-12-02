@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/misscomputer/mscomputer-miner/pkg/strictjson"
 
 	"github.com/misscomputer/mscomputer-miner/pkg/organic"
 )
@@ -161,7 +162,12 @@ func documentVersion(data []byte, current string) (string, error) {
 func decodeStrict(data []byte, target any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	return decoder.Decode(target)
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	// No typed re-encode compare here: Receipt overlays decode partial
+	// documents into an existing value by design.
+	return strictjson.Check("protocol", data, nil)
 }
 
 // ReceiptMatchesTicket is ReceiptMatchesTicketV4 over lifecycle values.

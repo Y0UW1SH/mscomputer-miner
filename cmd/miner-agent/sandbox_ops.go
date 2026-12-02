@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -93,13 +94,59 @@ func loadSandboxOps(mode, path, leases string) (*sandboxOpsSettings, error) {
 		return nil, fmt.Errorf("sandbox ops config: %w", err)
 	}
 	ms := func(value int64) time.Duration { return time.Duration(value) * time.Millisecond }
-	return &sandboxOpsSettings{
+	settings := &sandboxOpsSettings{
 		helper: sandboxbackend.OpsHelper{Dir: parsed.HelperDir, SHA256: parsed.HelperSHA256, Keepalive: parsed.HelperKeepalive},
 		config: miner.SandboxOpsConfig{
 			StartResolution: ms(parsed.StartResolutionMS), StateTimeout: ms(parsed.StateTimeoutMS), KillGrace: ms(parsed.KillGraceMS),
 			MaxInFlight: parsed.MaxInFlight, MaxInFlightBytes: parsed.MaxInFlightBytes, MaxOutcomes: parsed.MaxOutcomes,
 		},
-	}, nil
+	}
+	if err := checkSandboxOpsFloors(settings.config); err != nil {
+		slog.Error("sandbox ops are configured below the operational minimums; the sandbox-ops-v1 capability (and direct files) is NOT advertised until the ops config is fixed",
+			"config", path, "error", err)
+		return nil, errSandboxOpsSuppressed
+	}
+	return settings, nil
+}
+
+// errSandboxOpsSuppressed is loadSandboxOps' answer for a well-formed ops
+// config below the operational minimums: the agent runs without ops (and
+// without direct files, which need them) instead of refusing to start.
+var errSandboxOpsSuppressed = errors.New("sandbox ops suppressed: config below the operational minimums")
+
+// Operational minimums of an ops config. An honest host is far above them
+// (installer: 15 s / 20 s / 5 s, 16 ops, 4 MiB, 256 outcomes); below them the
+// advertised ops are not usable by the validator and tenants (one
+// lease's share of the in-flight bound, see miner.SandboxOpsConfig, would be
+// a single op or the timeouts shorter than one helper round trip).
+const (
+	minOpsStartResolution  = time.Second
+	minOpsStateTimeout     = 2 * time.Second
+	minOpsKillGrace        = 100 * time.Millisecond
+	minOpsInFlight         = 4
+	minOpsInFlightBytes    = 1 << 20
+	minOpsRetainedOutcomes = 16
+)
+
+// checkSandboxOpsFloors refuses ops parameters below the operational
+// minimums. The upper bounds and the presence checks stay with
+// miner.SandboxOpsConfig.
+func checkSandboxOpsFloors(c miner.SandboxOpsConfig) error {
+	switch {
+	case c.StartResolution < minOpsStartResolution:
+		return fmt.Errorf("start_resolution_ms %d is below %d", c.StartResolution.Milliseconds(), minOpsStartResolution.Milliseconds())
+	case c.StateTimeout < minOpsStateTimeout:
+		return fmt.Errorf("state_timeout_ms %d is below %d", c.StateTimeout.Milliseconds(), minOpsStateTimeout.Milliseconds())
+	case c.KillGrace < minOpsKillGrace:
+		return fmt.Errorf("kill_grace_ms %d is below %d", c.KillGrace.Milliseconds(), minOpsKillGrace.Milliseconds())
+	case c.MaxInFlight < minOpsInFlight:
+		return fmt.Errorf("max_in_flight %d is below %d", c.MaxInFlight, minOpsInFlight)
+	case c.MaxInFlightBytes < minOpsInFlightBytes:
+		return fmt.Errorf("max_in_flight_bytes %d is below %d", c.MaxInFlightBytes, minOpsInFlightBytes)
+	case c.MaxOutcomes < minOpsRetainedOutcomes:
+		return fmt.Errorf("max_outcomes %d is below %d", c.MaxOutcomes, minOpsRetainedOutcomes)
+	}
+	return nil
 }
 
 // enableSandboxOps enables the ops store and lane. It runs only after both
